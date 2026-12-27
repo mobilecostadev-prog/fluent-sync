@@ -1,2 +1,237 @@
-# fluent-sync
-Projeto para sincronização de base de dados do Fluent
+# Fluent Database Sync
+
+## 📋 Visão Geral
+
+O **Fluent Database Sync** é uma ferramenta TypeScript para sincronizar a **estrutura** (DDL) entre bancos PostgreSQL — em especial Supabase — diretamente de banco para banco (DB‑to‑DB), sem arquivos intermediários. Também exporta metadados locais modelados a partir do dicionário do Fluent Delphi (tabelas `ss009`, `ss012`, `ss013`, `ss036`) para JSON.
+
+A sincronização usa o driver [`pg`](https://node-postgres.com/) com SQL real no PostgreSQL (não usa a API REST do Supabase, que não é capaz de executar DDL).
+
+## 🛠️ Funcionalidades
+
+| Categoria | Funcionalidades |
+|-----------|----------------|
+| **Sync DB‑to‑DB** | Lê a estrutura do banco fonte e aplica no destino: tabelas, colunas, defaults, identity/serial, PK, UNIQUE, CHECK, FK, índices, triggers (com funções de trigger) e comentários |
+| **Import com filtro** | Aplica apenas tabelas específicas (`t1,t2`) |
+| **Idempotente e não destrutivo** | Pode ser reexecutado; cria apenas o que falta no destino, sem remover objetos existentes |
+| **Configurações** | Credenciais fonte/destino salvas via Prisma (`SupabaseConfiguration`) |
+| **Export local** | Exporta os metadados do Prisma (`TableDefinition`, `FieldDefinition`, `IndexDefinition`, `TriggerDefinition`, `ConstraintDefinition`) para `export/structure.json` |
+| **CLI** | Comandos de sync, configuração, init, status e reset |
+
+## 📦 Instalação
+
+```bash
+npm install
+npm run prisma:generate
+npm run build
+```
+
+Requisitos: Node.js 20+ e acesso de rede aos bancos PostgreSQL de origem e destino.
+
+## ⚙️ Configuração
+
+Copie `.env.example` para `.env` e preencha:
+
+```env
+# Banco FONTE (de onde a estrutura é lida)
+SUPABASE_SOURCE_URL="postgresql://postgres:SUA_SENHA@localhost:5432/postgres"
+
+# Banco DESTINO (onde a estrutura é aplicada)
+SUPABASE_DEST_URL="postgresql://postgres:SUA_SENHA@db.xxx.supabase.co:5432/postgres"
+
+# Banco LOCAL usado pelo Prisma (export e tabela SupabaseConfiguration)
+DB_URL="postgresql://postgres:SUA_SENHA@localhost:5432/fluent_sync"
+
+APP_NAME="Fluent Database Sync - Supabase"
+```
+
+Observações:
+
+- Senhas com caracteres especiais (`@`, `#`, `/`, `:`, `?`) devem ser codificadas na URL (ex.: `@` → `%40`).
+- Bancos remotos (ex.: Supabase) usam TLS automaticamente; para forçar outro comportamento use `?sslmode=disable|require|verify-ca|verify-full` na URL.
+- O `.env` contém credenciais sensíveis e está no `.gitignore` — **não o commite**.
+- `DB_URL` é usado apenas pelo Prisma (comandos `status`, `reset`, `supabase:config:*`, `export` e `init`). O sync DB‑to‑DB usa somente `SUPABASE_SOURCE_URL` e `SUPABASE_DEST_URL`.
+
+### Inicializando o banco local (Prisma)
+
+```bash
+npm run prisma:push        # equivale a: prisma db push (lê DB_URL)
+# ou
+node dist/index.js init
+```
+
+Isso cria as tabelas do Prisma, incluindo `SupabaseConfiguration`.
+
+## 🚀 Comandos CLI
+
+### Sincronização de estrutura (banco → banco)
+
+| Comando | Descrição |
+|---------|-----------|
+| `node dist/index.js sync:supabase [t1,t2]` | Sincronização completa: lê a estrutura do fonte e aplica no destino (filtro opcional de tabelas) |
+| `node dist/index.js export:supabase [t1,t2]` | Aplica a estrutura do banco fonte no banco destino (filtro opcional de tabelas) |
+| `node dist/index.js import:supabase [t1,t2]` | Idem, com filtro opcional de tabelas (lista separada por vírgula) |
+| `node dist/index.js export:and:import:supabase [t1,t2]` | Alias para a sincronização completa |
+| `node dist/index.js check:supabase` | Valida as URLs e testa as conexões fonte/destino |
+
+Toda a aplicação no destino roda em uma **única transação**: se algo falhar, é feito rollback e nada fica parcialmente aplicado. O código de saída é `1` em caso de erro.
+
+**Dependências automáticas no filtro de tabelas:** ao informar `[t1,t2]`, o sync inclui automaticamente (de forma recursiva) as tabelas de que elas dependem:
+
+- tabelas referenciadas por chaves estrangeiras (FKs);
+- tabelas referenciadas pelas funções de trigger (`%TYPE`, `%ROWTYPE`, `tabela.coluna`, `FROM/INTO/JOIN/UPDATE tabela`);
+- sequências referenciadas por defaults de coluna (`nextval(...)`) e por funções de trigger (`nextval/currval/setval`), criadas na Fase 0 — sequências de colunas `serial` convertidas em `IDENTITY` são criadas automaticamente pela própria coluna e não são duplicadas.
+
+Cada inclusão automática aparece no log com o motivo (ex.: `+ ss032 — incluída por: função "ss_00007" (trigger "ss_00007" de "ss012")`). Tabelas inexistentes informadas explicitamente no filtro continuam gerando erro.
+
+### Configuração Supabase (Prisma)
+
+| Comando | Descrição |
+|---------|-----------|
+| `node dist/index.js supabase:config:setup` | Verifica a tabela de configurações e lista as configurações salvas |
+| `node dist/index.js supabase:config:add <nome> <url_fonte> <url_destino>` | Adiciona uma configuração |
+| `node dist/index.js supabase:config:remove <nome>` | Remove uma configuração |
+| `node dist/index.js supabase:config:list` | Lista as configurações salvas (senhas mascaradas) |
+| `node dist/index.js supabase:config:get <nome>` | Mostra a configuração e testa as conexões fonte/destino |
+
+### Export local e manutenção
+
+| Comando | Descrição |
+|---------|-----------|
+| `node dist/index.js export` | Exporta os metadados locais (Prisma) para `export/structure.json` |
+| `node dist/index.js init` | Inicializa/atualiza o banco local executando `prisma db push` |
+| `node dist/index.js status` | Mostra a quantidade de tabelas cadastradas no banco local |
+| `node dist/index.js reset` | Remove e recria o schema `public` do banco local (DB_URL) — **destrutivo** |
+| `node dist/index.js reset-and-init` | `reset` seguido de `init` |
+
+### Scripts npm
+
+| Script | Descrição |
+|--------|-----------|
+| `npm run dev` | Executa o CLI em modo desenvolvimento (`ts-node-dev`) |
+| `npm run build` | Compila TypeScript para `dist/` |
+| `npm start` | Executa `dist/index.js` |
+| `npm run prisma:generate` | Gera o Prisma Client |
+| `npm run prisma:push` | Aplica o schema Prisma no banco `DB_URL` (`prisma db push`) |
+| `npm run prisma:migrate` | Aplica migrações (`prisma migrate deploy`) |
+
+## 🔄 Fluxo de Trabalho
+
+```bash
+# 1. Build
+npm run build
+
+# 2. Verificar conexões
+node dist/index.js check:supabase
+
+# 3. Sincronizar estrutura (fonte -> destino)
+node dist/index.js sync:supabase
+
+# 4. Sincronizar apenas tabelas específicas
+node dist/index.js import:supabase clientes,pedidos
+```
+
+## 🗄️ O que é sincronizado
+
+- **Tabelas** do schema `public` (tabelas comuns; partições e a tabela `_prisma_migrations` são ignoradas)
+- **Colunas**: tipo, `NOT NULL`, `DEFAULT`, identity/serial (convertidos em `GENERATED ... AS IDENTITY`), colunas geradas (`STORED`) e comentários
+- **Constraints**: `PRIMARY KEY`, `UNIQUE`, `CHECK` e `FOREIGN KEY` (FKs são aplicadas depois de todas as tabelas; FKs cuja tabela referenciada não existe no destino são ignoradas com aviso)
+- **Índices** (excluindo os que apenas sustentam constraints)
+- **Triggers** não internos e suas **funções de trigger** (`CREATE OR REPLACE FUNCTION`)
+- **Sequências** referenciadas por defaults de coluna (`nextval(...)`) e funções de trigger (`nextval/currval/setval`), criadas na Fase 0 (sequências de colunas `serial` viram `IDENTITY` e são criadas pela própria coluna)
+- **Funções de trigger em linguagem C** (ex.: `lo_manage`, de `$libdir/lo`): não são recriadas via `CREATE FUNCTION` (exigiria superusuário); o sync instala a extensão correspondente no destino com `CREATE EXTENSION IF NOT EXISTS <extensão> WITH SCHEMA <schema>` (ex.: `lo`). Se a extensão não estiver disponível/instalável no destino, o trigger é ignorado com aviso (`WARN`) no log
+
+### Limitações conhecidas
+
+- Sincroniza apenas a **estrutura**, não os dados.
+- Não sincroniza tipos customizados (enums, domains), políticas RLS/grants, publicações/replicação nem objetos de outros schemas.
+- Extensões são instaladas automaticamente apenas quando exigidas por funções de trigger em linguagem C; funções SQL/PL/pgSQL que dependam de outras extensões (ex.: `digest()` do `pgcrypto`) requerem a extensão já instalada no destino.
+- Tabelas/colunas/constraints existentes no destino **não** são alteradas nem removidas: apenas o que falta é criado (colunas novas são adicionadas com `ALTER TABLE ... ADD COLUMN`).
+- Funções de trigger são recriadas com `CREATE OR REPLACE FUNCTION` (podem sobrescrever uma função de mesmo nome no destino).
+- Tabelas com colunas `NOT NULL` sem default não podem ter a coluna adicionada a uma tabela já existente com dados.
+
+## 🗄️ Estrutura de Dados (metadados locais)
+
+| Tabela Delphi | Model Prisma | Descrição |
+|---------------|--------------|-----------|
+| **ss009** (Tabelas) | `TableDefinition` | Metadados de tabelas do dicionário |
+| **ss012** (Campos) | `FieldDefinition` | Colunas/campos de cada tabela |
+| **ss013** (Índices) | `IndexDefinition` | Índices criados sobre as tabelas |
+| **ss036** (Triggers) | `TriggerDefinition` | Triggers e procedimentos armazenados |
+| **Constraints** | `ConstraintDefinition` | Chaves PK, FK, Unique, Check |
+| — | `SupabaseConfiguration` | Configurações de conexão fonte/destino |
+| — | `EnvironmentConfig`, `MigrationHistory` | Configurações de ambiente e histórico de migrações |
+
+## 🏗️ Arquitetura
+
+```
+src/
+├── index.ts                              # CLI (comandos e apresentação)
+└── services/
+    ├── postgres-sync.service.ts          # Leitura do catálogo (pg_catalog) e aplicação de DDL via pg
+    ├── initialize-database.ts            # handler() de init (prisma db push) + reexports do sync
+    ├── export-structure.ts               # Export JSON dos metadados Prisma + validação Zod
+    ├── supabase-config.service.ts        # CRUD de configurações (Prisma) e teste de conexões
+    └── logger.ts                         # Log de processamento (console + logs/fluent-sync-AAAA-MM-DD.log)
+```
+
+Tecnologias: TypeScript (ES2022), Prisma ORM, `pg` (node-postgres), Zod, dotenv.
+
+## 🐛 Tratamento de Erros
+
+- Falhas de conexão, URL inválida, tabela inexistente no filtro ou erro de DDL retornam `success: false` com a mensagem em `error`.
+- O CLI imprime `❌`/`📝` e define exit code `1`.
+- O sync no destino é transacional (rollback em caso de erro).
+
+## 📝 Logs de processamento
+
+Todas as operações (sync, export, import, init, reset, status, check e configurações) registram o passo a passo do processamento no console **e** em um arquivo de log por dia:
+
+```
+logs/fluent-sync-AAAA-MM-DD.log
+```
+
+Formato de cada linha:
+
+```
+[2026-12-27 11:45:03.123] [INFO] [Fase 1/4] (1/4) Aplicando tabela "auditoria"
+[2026-12-27 11:45:03.140] [SUCCESS]   → Tabela "auditoria" criada (2 coluna(s))
+[2026-12-27 11:45:03.201] [ERROR] Falha ao aplicar estrutura na tabela "pedidos": ...
+```
+
+Níveis: `DEBUG`, `INFO`, `SUCCESS`, `WARN`, `ERROR`. Cada execução registra o comando, início/fim, tempo total, exit code e o caminho do arquivo de log. Senhas são sempre mascaradas (`usuario:***@host`).
+
+O que é registrado por operação:
+
+- **sync / export / import**: conexão com fonte e destino (URL mascarada), total de tabelas encontradas, dependências incluídas automaticamente (com o motivo), sequências necessárias, leitura tabela a tabela (colunas, constraints, índices, triggers), cada fase (sequências → tabelas → FKs → índices → triggers), instalação de extensões para funções C, criação/alteração de colunas e constraints, `BEGIN`/`COMMIT`/`ROLLBACK` e erros por tabela.
+- **export local**: leitura dos metadados via Prisma, total de tabelas e gravação do JSON.
+- **init / reset / reset-and-init**: comandos executados, criação/recriação do schema e saída do `prisma db push`.
+- **status / check:supabase / supabase:config:\***: consultas, validações e testes de conexão (fonte e destino).
+
+Variáveis de ambiente opcionais:
+
+| Variável | Descrição | Padrão |
+|----------|-----------|--------|
+| `FLUENT_SYNC_LOG_LEVEL` | Nível mínimo exibido/gravado: `debug`, `info`, `warn`, `error` ou `silent` | `info` |
+| `FLUENT_SYNC_LOG_DIR` | Diretório dos arquivos de log (relativo ao diretório atual ou absoluto) | `logs/` na raiz do projeto |
+
+Exemplos:
+
+```bash
+# Log detalhado (inclui passos de DEBUG)
+FLUENT_SYNC_LOG_LEVEL=debug node dist/index.js sync:supabase
+
+# Somente avisos e erros no console/arquivo
+FLUENT_SYNC_LOG_LEVEL=warn node dist/index.js check:supabase
+
+# Logs em outro diretório
+FLUENT_SYNC_LOG_DIR=D:/logs/fluent node dist/index.js export
+```
+
+## 🔐 Segurança
+
+- Senhas são mascaradas em todos os logs (`postgresql://usuario:***@host:porta/banco`).
+- Não commite o `.env`. Se credenciais já foram expostas (ex.: em histórico git ou prints), revogue‑as e gere novas.
+
+## 📄 Licença
+
+MIT.

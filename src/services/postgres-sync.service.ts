@@ -1,0 +1,1882 @@
+import { Client, ClientConfig } from 'pg';
+import { from as copyFrom, to as copyTo } from 'pg-copy-streams';
+import { pipeline } from 'stream/promises';
+import { config } from 'dotenv';
+import * as path from 'path';
+import { logger } from './logger';
+
+// Carrega o .env da raiz do projeto (funciona tanto em src/services quanto em dist/services)
+config({ path: path.resolve(__dirname, '..', '..', '.env') });
+// Fallback: .env do diretório atual (dotenv não sobrescreve variáveis já definidas)
+config();
+
+export type ConnectionEnvVar = 'SUPABASE_SOURCE_URL' | 'SUPABASE_DEST_URL';
+
+export interface TableSyncResult {
+  table: string;
+  success: boolean;
+  columnsCount: number;
+  indexesCount: number;
+  triggersCount: number;
+  constraintsCount: number;
+  error?: string;
+}
+
+export interface TableDataResult {
+  table: string;
+  codtable: string;
+  description: string | null;
+  success: boolean;
+  skipped?: boolean;
+  rowsCopied?: number;
+  reason?: string;
+  error?: string;
+}
+
+export interface DataExportResult {
+  success: boolean;
+  message: string;
+  error?: string;
+  /** Registros com export=1 encontrados em public.ss009 */
+  flaggedTables: number;
+  /** Registros de ss009 cujo codtable correspondeu a uma tabela física em public */
+  resolvedTables: number;
+  /** Tabelas efetivamente selecionadas (após filtro opcional) */
+  selectedTables: number;
+  /** Tabelas cujos dados foram copiados com sucesso */
+  copiedTables: number;
+  /** Tabelas selecionadas ignoradas (ex.: ausente no destino) */
+  skippedTables: number;
+  /** Registros export=1 sem tabela física correspondente (views/inexistentes) */
+  unresolvedTables: number;
+  rowsCopied: number;
+  results: TableDataResult[];
+}
+
+export interface DataExportOptions {
+  /** Avisar individualmente quando um nome do filtro não estiver marcado com export=1 */
+  warnUnselected?: boolean;
+}
+
+export interface SyncResult {
+  success: boolean;
+  message: string;
+  error?: string;
+  tablesProcessed?: number;
+  exportedTables?: number;
+  importedTables?: number;
+  results: TableSyncResult[];
+  /** Resultado da fase de exportação de dados (tabelas com ss009.export=1) */
+  data?: DataExportResult;
+}
+
+const TARGET_SCHEMA = 'public';
+const IGNORED_TABLES = new Set(['_prisma_migrations']);
+
+interface SourceTable {
+  name: string;
+  comment: string | null;
+}
+
+interface SourceColumn {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultExpr: string | null;
+  identity: string;
+  generated: string;
+  comment: string | null;
+}
+
+interface SourceConstraint {
+  name: string;
+  type: string;
+  definition: string;
+  referencedSchema: string | null;
+  referencedTable: string | null;
+}
+
+interface SourceIndex {
+  name: string;
+  definition: string;
+}
+
+interface SourceTrigger {
+  name: string;
+  definition: string;
+  functionDefinition: string;
+  functionName: string;
+  functionSchema: string;
+  functionLanguage: string;
+  functionLibrary: string | null;
+  functionExtension: string | null;
+}
+
+interface SourceStructure {
+  table: SourceTable;
+  columns: SourceColumn[];
+  constraints: SourceConstraint[];
+  indexes: SourceIndex[];
+  triggers: SourceTrigger[];
+}
+
+interface SourceSequence {
+  name: string;
+  dataType: string;
+  start: string;
+  increment: string;
+  minValue: string;
+  maxValue: string;
+  cache: string;
+  cycle: boolean;
+  comment: string | null;
+  ownedByTable: string | null;
+  ownedByColumn: string | null;
+  /** Sequência interna de coluna IDENTITY (criada automaticamente pela própria coluna) */
+  internal: boolean;
+}
+
+interface SourceSnapshot {
+  structures: SourceStructure[];
+  sequences: SourceSequence[];
+}
+
+function toMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function quoteIdent(identifier: string): string {
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+function qualified(tableName: string, schema: string = TARGET_SCHEMA): string {
+  return `${quoteIdent(schema)}.${quoteIdent(tableName)}`;
+}
+
+function quoteLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+// ---------------------------------------------------------------------------
+// Conexão
+// ---------------------------------------------------------------------------
+
+function parseConnectionString(rawValue: string, sourceLabel: string): ClientConfig {
+  const raw = rawValue.trim().replace(/^["']|["']$/g, '');
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(
+      `${sourceLabel}: URL de conexão inválida. Use o formato postgresql://usuario:senha@host:porta/banco`
+    );
+  }
+
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new Error(
+      `${sourceLabel}: protocolo "${url.protocol}" não suportado. Use uma URL postgresql:// (o supabase-js/REST não é usado para DDL).`
+    );
+  }
+
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new Error(`${sourceLabel}: host não informado na URL de conexão.`);
+  }
+
+  const isLocal =
+    host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.localhost');
+
+  // `sslmode` explícito na URL tem prioridade. Sem ele, bancos remotos (ex.: Supabase) usam TLS.
+  const sslMode = (url.searchParams.get('sslmode') ?? '').toLowerCase();
+  let ssl: ClientConfig['ssl'];
+  if (sslMode === 'disable') {
+    ssl = false;
+  } else if (sslMode === 'verify-ca' || sslMode === 'verify-full') {
+    ssl = { rejectUnauthorized: true };
+  } else if (sslMode) {
+    ssl = { rejectUnauthorized: false };
+  } else {
+    ssl = isLocal ? false : { rejectUnauthorized: false };
+  }
+
+  const decode = (value: string): string => {
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return value;
+    }
+  };
+
+  return {
+    host,
+    port: url.port ? Number(url.port) : 5432,
+    user: decode(url.username),
+    password: decode(url.password),
+    database: decode(url.pathname.replace(/^\//, '')) || 'postgres',
+    ssl,
+    application_name: 'fluent-sync',
+    connectionTimeoutMillis: 15000,
+  };
+}
+
+export function getConnectionConfig(envVar: ConnectionEnvVar): ClientConfig {
+  const rawValue = process.env[envVar];
+  if (!rawValue || !rawValue.trim()) {
+    throw new Error(`Variável de ambiente ${envVar} não configurada. Defina-a no arquivo .env.`);
+  }
+  return parseConnectionString(rawValue, envVar);
+}
+
+/**
+ * Mascara a senha de uma URL de conexão para exibição segura em logs.
+ */
+export function maskConnectionString(rawValue: string | undefined): string {
+  if (!rawValue || !rawValue.trim()) return '(não configurada)';
+  const raw = rawValue.trim().replace(/^["']|["']$/g, '');
+  try {
+    const url = new URL(raw);
+    const auth = url.username ? `${url.username}${url.password ? ':***' : ''}@` : '';
+    return `${url.protocol}//${auth}${url.host}${url.pathname}`;
+  } catch {
+    return raw.replace(/\/\/([^:@/]+):[^@/]*@/, '//$1:***@');
+  }
+}
+
+export async function testConnectionUrl(
+  connectionString: string
+): Promise<{ ok: boolean; error?: string }> {
+  let client: Client | null = null;
+  try {
+    client = new Client(parseConnectionString(connectionString, 'URL de conexão'));
+    await client.connect();
+    await client.query('SELECT 1');
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: toMessage(error) };
+  } finally {
+    if (client) {
+      try {
+        await client.end();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export async function testPostgresConnection(
+  envVar: ConnectionEnvVar
+): Promise<{ ok: boolean; error?: string }> {
+  const rawValue = process.env[envVar];
+  if (!rawValue || !rawValue.trim()) {
+    return { ok: false, error: `Variável de ambiente ${envVar} não configurada.` };
+  }
+  return testConnectionUrl(rawValue);
+}
+
+// ---------------------------------------------------------------------------
+// Leitura do catálogo do banco fonte
+// ---------------------------------------------------------------------------
+
+async function readSourceTables(client: Client): Promise<SourceTable[]> {
+  const { rows } = await client.query(
+    `SELECT c.relname AS name, obj_description(c.oid, 'pg_class') AS comment
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind = 'r'
+        AND NOT c.relispartition
+      ORDER BY c.relname`,
+    [TARGET_SCHEMA]
+  );
+  return (rows as SourceTable[]).filter((t) => !IGNORED_TABLES.has(t.name));
+}
+
+async function readColumns(client: Client, tableName: string): Promise<SourceColumn[]> {
+  const { rows } = await client.query(
+    `SELECT a.attname AS "name",
+            format_type(a.atttypid, a.atttypmod) AS "dataType",
+            NOT a.attnotnull AS "nullable",
+            pg_get_expr(d.adbin, d.adrelid) AS "defaultExpr",
+            a.attidentity AS "identity",
+            a.attgenerated AS "generated",
+            col_description(c.oid, a.attnum) AS "comment"
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE n.nspname = $1
+        AND c.relname = $2
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+      ORDER BY a.attnum`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return rows as SourceColumn[];
+}
+
+async function readConstraints(client: Client, tableName: string): Promise<SourceConstraint[]> {
+  const { rows } = await client.query(
+    `SELECT con.conname AS "name",
+            con.contype AS "type",
+            pg_get_constraintdef(con.oid) AS "definition",
+            CASE WHEN con.contype = 'f' THEN fn.nspname END AS "referencedSchema",
+            CASE WHEN con.contype = 'f' THEN fc.relname END AS "referencedTable"
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_class fc ON fc.oid = con.confrelid
+       LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+      WHERE n.nspname = $1
+        AND c.relname = $2
+        AND con.contype IN ('p', 'u', 'c', 'f')
+      ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'c' THEN 2 ELSE 3 END,
+               con.conname`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return rows as SourceConstraint[];
+}
+
+async function readIndexes(client: Client, tableName: string): Promise<SourceIndex[]> {
+  // Exclui índices que apenas sustentam constraints (PK/UNIQUE), pois já são criados via constraint
+  const { rows } = await client.query(
+    `SELECT i.relname AS "name",
+            pg_get_indexdef(ix.indexrelid) AS "definition"
+       FROM pg_index ix
+       JOIN pg_class i ON i.oid = ix.indexrelid
+       JOIN pg_class t ON t.oid = ix.indrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       LEFT JOIN pg_constraint con ON con.conindid = ix.indexrelid AND con.contype IN ('p', 'u')
+      WHERE n.nspname = $1
+        AND t.relname = $2
+        AND con.oid IS NULL
+      ORDER BY i.relname`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return rows as SourceIndex[];
+}
+
+async function readTriggers(client: Client, tableName: string): Promise<SourceTrigger[]> {
+  const { rows } = await client.query(
+    `SELECT t.tgname AS "name",
+            pg_get_triggerdef(t.oid) AS "definition",
+            pg_get_functiondef(t.tgfoid) AS "functionDefinition",
+            p.proname AS "functionName",
+            pn.nspname AS "functionSchema",
+            l.lanname AS "functionLanguage",
+            p.probin AS "functionLibrary",
+            (SELECT e.extname
+               FROM pg_depend d
+               JOIN pg_extension e ON e.oid = d.refobjid
+              WHERE d.classid = 'pg_proc'::regclass
+                AND d.objid = p.oid
+                AND d.deptype = 'e'
+              LIMIT 1) AS "functionExtension"
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_proc p ON p.oid = t.tgfoid
+       JOIN pg_namespace pn ON pn.oid = p.pronamespace
+       JOIN pg_language l ON l.oid = p.prolang
+      WHERE n.nspname = $1
+        AND c.relname = $2
+        AND NOT t.tgisinternal
+      ORDER BY t.tgname`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return rows as SourceTrigger[];
+}
+
+async function readSequences(client: Client): Promise<SourceSequence[]> {
+  const { rows } = await client.query(
+    `SELECT s.relname AS "name",
+            format_type(q.seqtypid, NULL) AS "dataType",
+            q.seqstart::text AS "start",
+            q.seqincrement::text AS "increment",
+            q.seqmin::text AS "minValue",
+            q.seqmax::text AS "maxValue",
+            q.seqcache::text AS "cache",
+            q.seqcycle AS "cycle",
+            obj_description(s.oid, 'pg_class') AS "comment",
+            t.relname AS "ownedByTable",
+            a.attname AS "ownedByColumn",
+            COALESCE(dep.deptype, '') AS "dependencyType"
+       FROM pg_class s
+       JOIN pg_namespace ns ON ns.oid = s.relnamespace AND ns.nspname = $1
+       JOIN pg_sequence q ON q.seqrelid = s.oid
+       LEFT JOIN pg_depend dep
+              ON dep.classid = 'pg_class'::regclass
+             AND dep.objid = s.oid
+             AND dep.refclassid = 'pg_class'::regclass
+             AND dep.deptype IN ('a', 'i')
+       LEFT JOIN pg_class t ON t.oid = dep.refobjid
+       LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = dep.refobjsubid
+      WHERE s.relkind = 'S'
+      ORDER BY s.relname`,
+    [TARGET_SCHEMA]
+  );
+  return (rows as Array<Omit<SourceSequence, 'internal'> & { dependencyType: string }>).map((row) => ({
+    name: row.name,
+    dataType: row.dataType,
+    start: row.start,
+    increment: row.increment,
+    minValue: row.minValue,
+    maxValue: row.maxValue,
+    cache: row.cache,
+    cycle: row.cycle,
+    comment: row.comment,
+    ownedByTable: row.ownedByTable,
+    ownedByColumn: row.ownedByColumn,
+    internal: row.dependencyType === 'i',
+  }));
+}
+
+async function readTableStructure(client: Client, table: SourceTable): Promise<SourceStructure> {
+  return {
+    table,
+    columns: await readColumns(client, table.name),
+    constraints: await readConstraints(client, table.name),
+    indexes: await readIndexes(client, table.name),
+    triggers: await readTriggers(client, table.name),
+  };
+}
+
+/**
+ * Extrai os nomes de tabelas (do schema sincronizado) referenciados no corpo de uma função
+ * (ex.: `%TYPE`, `%ROWTYPE`, `tabela.coluna`, `FROM/INTO/JOIN/UPDATE tabela`).
+ * Apenas tabelas existentes em `available` e diferentes de `selfTable` são retornadas.
+ */
+function extractReferencedTables(
+  functionDefinition: string,
+  available: Set<string>,
+  selfTable: string
+): string[] {
+  const found = new Set<string>();
+  const identRe = /"([^"]+)"|[A-Za-z_][A-Za-z0-9_$]*/g;
+  let match: RegExpExecArray | null;
+  while ((match = identRe.exec(functionDefinition)) !== null) {
+    const quoted = match[1] !== undefined;
+    const rawName = quoted ? match[1] : match[0];
+    const candidate = quoted ? rawName : rawName.toLowerCase();
+    if (candidate === selfTable || !available.has(candidate)) continue;
+
+    const before = functionDefinition.slice(Math.max(0, match.index - 48), match.index);
+    const after = functionDefinition.slice(match.index + match[0].length, match.index + match[0].length + 24);
+
+    // Referência qualificada: FROM / JOIN / INTO / UPDATE / TABLE / ONLY <nome> ou public.<nome>
+    const precededByKeyword =
+      /(?:^|[^A-Za-z0-9_$])(?:from|join|into|update|table|only)\s*$/i.test(before) ||
+      /(?:^|[^A-Za-z0-9_$])(?:public|"public")\s*\.\s*$/i.test(before);
+    // Referência por coluna/atributo: <nome>.campo, <nome>%type, <nome>%rowtype
+    const followedByMember = /^\s*(?:\.|%(?:type|rowtype)\b)/i.test(after);
+
+    if (precededByKeyword || followedByMember) {
+      found.add(candidate);
+    }
+  }
+  return Array.from(found);
+}
+
+/**
+ * Colunas serial-like (default nextval em coluna inteira) são convertidas para IDENTITY,
+ * que cria a própria sequência no destino — a sequência original não precisa ser criada.
+ */
+function isSerialLikeColumn(column: SourceColumn): boolean {
+  return (
+    Boolean(column.defaultExpr) &&
+    /^nextval\(/i.test(column.defaultExpr as string) &&
+    /^(smallint|integer|bigint)$/i.test(column.dataType)
+  );
+}
+
+/**
+ * Extrai nomes de sequências referenciadas por nextval/currval/setval em uma expressão SQL
+ * (default de coluna ou corpo de função de trigger).
+ */
+function extractReferencedSequences(sql: string): string[] {
+  const found = new Set<string>();
+  const re = /(?:nextval|currval|setval)\s*\(\s*'((?:[^']|'')+)'/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(sql)) !== null) {
+    let name = match[1].replace(/''/g, "'").trim();
+    const dot = name.lastIndexOf('.');
+    if (dot >= 0) {
+      const schemaPart = name.slice(0, dot).replace(/"/g, '').toLowerCase();
+      if (schemaPart !== TARGET_SCHEMA) continue;
+      name = name.slice(dot + 1);
+    }
+    name = name.replace(/"/g, '');
+    if (name) found.add(name);
+  }
+  return Array.from(found);
+}
+
+interface TableDependency {
+  table: string;
+  reason: string;
+}
+
+/**
+ * Lê as dependências diretas de uma tabela: tabelas referenciadas por FKs e por funções de trigger.
+ */
+async function readTableDependencies(
+  client: Client,
+  tableName: string,
+  available: Set<string>
+): Promise<TableDependency[]> {
+  const deps: TableDependency[] = [];
+
+  const constraints = await readConstraints(client, tableName);
+  for (const con of constraints) {
+    if (con.type !== 'f' || !con.referencedTable) continue;
+    if (con.referencedSchema !== TARGET_SCHEMA) continue;
+    if (con.referencedTable === tableName || !available.has(con.referencedTable)) continue;
+    deps.push({
+      table: con.referencedTable,
+      reason: `FK "${con.name}" de "${tableName}"`,
+    });
+  }
+
+  const triggers = await readTriggers(client, tableName);
+  for (const trigger of triggers) {
+    const referenced = extractReferencedTables(trigger.functionDefinition, available, tableName);
+    for (const name of referenced) {
+      deps.push({
+        table: name,
+        reason: `função "${trigger.functionName}" (trigger "${trigger.name}" de "${tableName}")`,
+      });
+    }
+  }
+
+  return deps;
+}
+
+interface ExpandedSelection {
+  tables: SourceTable[];
+  autoIncluded: Array<{ table: string; includedFor: string }>;
+}
+
+/**
+ * Expande a seleção de tabelas incluindo recursivamente as dependências (FKs e funções de trigger).
+ * Tabelas do filtro explícito têm prioridade; dependências são descobertas em largura até fechar o conjunto.
+ */
+async function expandSelectionWithDependencies(
+  client: Client,
+  allTables: SourceTable[],
+  requestedNames: string[]
+): Promise<ExpandedSelection> {
+  const available = new Set(allTables.map((t) => t.name));
+  const selected = new Set(requestedNames);
+  let frontier = allTables.filter((t) => selected.has(t.name)).map((t) => t.name);
+  const autoIncluded: Array<{ table: string; includedFor: string }> = [];
+
+  while (frontier.length > 0) {
+    const next: string[] = [];
+    for (const tableName of frontier) {
+      const deps = await readTableDependencies(client, tableName, available);
+      for (const dep of deps) {
+        if (selected.has(dep.table)) continue;
+        selected.add(dep.table);
+        autoIncluded.push({ table: dep.table, includedFor: dep.reason });
+        next.push(dep.table);
+      }
+    }
+    frontier = next.sort();
+  }
+
+  return {
+    tables: allTables.filter((t) => selected.has(t.name)),
+    autoIncluded,
+  };
+}
+
+async function readSourceStructures(tableNames?: string[]): Promise<SourceSnapshot> {
+  logger.info(`Conectando ao banco fonte: ${maskConnectionString(process.env.SUPABASE_SOURCE_URL)}`);
+  const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+  await source.connect();
+  logger.debug('Conexão com o banco fonte estabelecida');
+  try {
+    const tables = await readSourceTables(source);
+    logger.info(`Banco fonte: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`);
+
+    let selected = tables;
+    if (tableNames && tableNames.length > 0) {
+      const requested = Array.from(new Set(tableNames.map((n) => n.trim()).filter(Boolean)));
+      const available = new Set(tables.map((t) => t.name));
+      const missing = requested.filter((n) => !available.has(n));
+      if (missing.length > 0) {
+        const message = `Tabelas não encontradas no schema "${TARGET_SCHEMA}" do banco fonte: ${missing.join(', ')}`;
+        logger.error(message);
+        throw new Error(message);
+      }
+      const wanted = new Set(requested);
+      selected = tables.filter((t) => wanted.has(t.name));
+      logger.info(`Filtro aplicado: ${selected.length} de ${tables.length} tabela(s) selecionada(s)`);
+
+      logger.info(
+        'Resolvendo dependências das tabelas selecionadas (FKs, funções de trigger e sequências)'
+      );
+      const expanded = await expandSelectionWithDependencies(source, tables, requested);
+      selected = expanded.tables;
+      if (expanded.autoIncluded.length > 0) {
+        logger.info(
+          `Dependências automáticas: ${expanded.autoIncluded.length} tabela(s) incluída(s) além do filtro`
+        );
+        for (const item of expanded.autoIncluded) {
+          logger.info(`  + ${item.table} — incluída por: ${item.includedFor}`);
+        }
+      } else {
+        logger.info('Nenhuma dependência adicional encontrada para as tabelas do filtro');
+      }
+      logger.info(
+        `Seleção final: ${selected.length} tabela(s) (${requested.length} do filtro + ${expanded.autoIncluded.length} dependência(s))`
+      );
+    }
+
+    const structures: SourceStructure[] = [];
+    let index = 0;
+    for (const table of selected) {
+      index += 1;
+      logger.info(`Lendo tabela "${table.name}" (${index}/${selected.length})`);
+      const structure = await readTableStructure(source, table);
+      logger.info(
+        `  → "${table.name}": ${structure.columns.length} coluna(s), ${structure.constraints.length} constraint(s), ` +
+          `${structure.indexes.length} índice(s), ${structure.triggers.length} trigger(s)`
+      );
+      structures.push(structure);
+    }
+    logger.info(`Leitura da estrutura concluída: ${structures.length} tabela(s)`);
+
+    // Sequências necessárias: referenciadas por defaults de coluna não convertidos em IDENTITY
+    // e por funções de trigger (nextval/currval/setval). Sequências de colunas IDENTITY/serial
+    // são criadas automaticamente pela própria coluna e não entram aqui.
+    const allSequences = await readSequences(source);
+    const sequenceByName = new Map(allSequences.map((seq) => [seq.name, seq]));
+    const identityOwned = new Set<string>();
+    for (const structure of structures) {
+      for (const column of structure.columns) {
+        if (
+          column.identity === 'a' ||
+          column.identity === 'd' ||
+          isSerialLikeColumn(column)
+        ) {
+          identityOwned.add(`${structure.table.name}.${column.name}`);
+        }
+      }
+    }
+    const sequenceReasons = new Map<string, string>();
+    const isNeededSequence = (name: string): boolean => {
+      const seq = sequenceByName.get(name);
+      if (!seq || seq.internal) return false;
+      if (seq.ownedByTable && seq.ownedByColumn) {
+        if (identityOwned.has(`${seq.ownedByTable}.${seq.ownedByColumn}`)) return false;
+      }
+      return true;
+    };
+    for (const structure of structures) {
+      for (const column of structure.columns) {
+        if (!column.defaultExpr || column.identity === 'a' || column.identity === 'd' || column.generated === 's') {
+          continue;
+        }
+        for (const name of extractReferencedSequences(column.defaultExpr)) {
+          if (sequenceReasons.has(name) || !isNeededSequence(name)) continue;
+          sequenceReasons.set(
+            name,
+            `default da coluna "${structure.table.name}"."${column.name}"`
+          );
+        }
+      }
+      for (const trigger of structure.triggers) {
+        for (const name of extractReferencedSequences(trigger.functionDefinition)) {
+          if (sequenceReasons.has(name) || !isNeededSequence(name)) continue;
+          sequenceReasons.set(
+            name,
+            `função "${trigger.functionName}" (trigger "${trigger.name}" de "${structure.table.name}")`
+          );
+        }
+      }
+    }
+    const sequences = allSequences.filter((seq) => sequenceReasons.has(seq.name));
+    if (sequences.length > 0) {
+      logger.info(`Sequências necessárias: ${sequences.length}`);
+      for (const seq of sequences) {
+        logger.info(`  + sequência "${seq.name}" — incluída por: ${sequenceReasons.get(seq.name)}`);
+      }
+    }
+
+    return { structures, sequences };
+  } finally {
+    try {
+      await source.end();
+      logger.debug('Conexão com o banco fonte encerrada');
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Aplicação da estrutura no banco destino
+// ---------------------------------------------------------------------------
+
+function buildColumnDefinition(column: SourceColumn): string {
+  const parts: string[] = [quoteIdent(column.name), column.dataType];
+
+  if (column.generated === 's' && column.defaultExpr) {
+    parts.push(`GENERATED ALWAYS AS (${column.defaultExpr}) STORED`);
+  } else if (column.identity === 'a' || column.identity === 'd') {
+    parts.push(
+      column.identity === 'a' ? 'GENERATED ALWAYS AS IDENTITY' : 'GENERATED BY DEFAULT AS IDENTITY'
+    );
+  } else if (column.defaultExpr) {
+    if (isSerialLikeColumn(column)) {
+      // Converte colunas serial/sequence em IDENTITY (cria a sequence automaticamente no destino)
+      parts.push('GENERATED BY DEFAULT AS IDENTITY');
+    } else {
+      parts.push(`DEFAULT ${column.defaultExpr}`);
+    }
+  }
+
+  if (!column.nullable) {
+    parts.push('NOT NULL');
+  }
+
+  return parts.join(' ');
+}
+
+async function tableExists(client: Client, schema: string, table: string): Promise<boolean> {
+  const { rows } = await client.query('SELECT to_regclass($1) AS reg', [qualified(table, schema)]);
+  return rows[0]?.reg != null;
+}
+
+async function getExistingColumnNames(client: Client, tableName: string): Promise<Set<string>> {
+  const { rows } = await client.query(
+    `SELECT a.attname AS name
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return new Set((rows as Array<{ name: string }>).map((r) => r.name));
+}
+
+async function getExistingConstraintNames(client: Client, tableName: string): Promise<Set<string>> {
+  const { rows } = await client.query(
+    `SELECT con.conname AS name
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = $2`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return new Set((rows as Array<{ name: string }>).map((r) => r.name));
+}
+
+async function triggerExists(client: Client, tableName: string, triggerName: string): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT 1
+       FROM pg_trigger t
+       JOIN pg_class c ON c.oid = t.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = $3 AND NOT t.tgisinternal
+      LIMIT 1`,
+    [TARGET_SCHEMA, tableName, triggerName]
+  );
+  return rows.length > 0;
+}
+
+function isSqlLanguageTrigger(language: string | undefined): boolean {
+  const normalized = (language ?? 'plpgsql').toLowerCase();
+  return normalized === 'plpgsql' || normalized === 'sql';
+}
+
+async function triggerFunctionResolvable(client: Client, trigger: SourceTrigger): Promise<boolean> {
+  const qualifiedName = `${quoteIdent(trigger.functionSchema)}.${quoteIdent(trigger.functionName)}()`;
+  const bareName = `${quoteIdent(trigger.functionName)}()`;
+  const { rows } = await client.query(
+    'SELECT to_regprocedure($1) AS qualified, to_regprocedure($2) AS bare',
+    [qualifiedName, bareName]
+  );
+  return rows[0]?.qualified != null || rows[0]?.bare != null;
+}
+
+async function tryCreateExtension(
+  client: Client,
+  extensionName: string,
+  schemaName: string
+): Promise<boolean> {
+  await client.query('SAVEPOINT fluent_sync_extension');
+  try {
+    await client.query(
+      `CREATE EXTENSION IF NOT EXISTS ${quoteIdent(extensionName)} WITH SCHEMA ${quoteIdent(schemaName)}`
+    );
+    await client.query('RELEASE SAVEPOINT fluent_sync_extension');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK TO SAVEPOINT fluent_sync_extension');
+    logger.debug(
+      `  → Não foi possível instalar a extensão "${extensionName}" no schema "${schemaName}": ${toMessage(error)}`
+    );
+    return false;
+  }
+}
+
+/**
+ * Funções de trigger em linguagem C (ex.: lo_manage, da extensão "lo") não podem ser criadas
+ * com CREATE FUNCTION por usuários sem privilégio de superusuário (ex.: Supabase).
+ * Nesses casos, tenta instalar a extensão correspondente no destino.
+ * @returns true se a função está resolvível no destino após a tentativa
+ */
+async function ensureExternalTriggerFunction(
+  client: Client,
+  trigger: SourceTrigger
+): Promise<boolean> {
+  if (await triggerFunctionResolvable(client, trigger)) return true;
+
+  const extensionName =
+    trigger.functionExtension ??
+    (trigger.functionLibrary?.startsWith('$libdir/')
+      ? trigger.functionLibrary.slice('$libdir/'.length)
+      : null);
+  if (!extensionName) return false;
+
+  logger.info(
+    `  → Instalando extensão "${extensionName}" no destino para a função "${trigger.functionSchema}"."${trigger.functionName}" (linguagem ${trigger.functionLanguage})`
+  );
+  await tryCreateExtension(client, extensionName, trigger.functionSchema);
+  if (await triggerFunctionResolvable(client, trigger)) return true;
+
+  await tryCreateExtension(client, extensionName, TARGET_SCHEMA);
+  return triggerFunctionResolvable(client, trigger);
+}
+
+async function addConstraint(client: Client, tableName: string, con: SourceConstraint): Promise<void> {
+  await client.query(
+    `ALTER TABLE ${qualified(tableName)} ADD CONSTRAINT ${quoteIdent(con.name)} ${con.definition}`
+  );
+}
+
+function toCreateIndexIfNotExists(indexDefinition: string): string {
+  return indexDefinition.replace(
+    /^CREATE\s+(UNIQUE\s+)?INDEX\s+/i,
+    (_match, unique: string | undefined) => `CREATE ${unique ?? ''}INDEX IF NOT EXISTS `
+  );
+}
+
+async function applyTable(client: Client, structure: SourceStructure): Promise<void> {
+  const tableName = structure.table.name;
+  const existed = await tableExists(client, TARGET_SCHEMA, tableName);
+
+  if (!existed) {
+    const columnDefs = structure.columns.map(buildColumnDefinition);
+    await client.query(`CREATE TABLE ${qualified(tableName)} (\n  ${columnDefs.join(',\n  ')}\n)`);
+    logger.info(`  → Tabela "${tableName}" criada (${structure.columns.length} coluna(s))`);
+  } else {
+    // Sincronização não destrutiva: adiciona apenas colunas que ainda não existem no destino
+    logger.info(`  → Tabela "${tableName}" já existe no destino; verificando colunas e constraints`);
+    const existingColumns = await getExistingColumnNames(client, tableName);
+    for (const column of structure.columns) {
+      if (existingColumns.has(column.name)) continue;
+      await client.query(
+        `ALTER TABLE ${qualified(tableName)} ADD COLUMN ${buildColumnDefinition(column)}`
+      );
+      logger.info(`  → Coluna "${column.name}" adicionada em "${tableName}"`);
+    }
+  }
+
+  if (structure.table.comment) {
+    await client.query(
+      `COMMENT ON TABLE ${qualified(tableName)} IS ${quoteLiteral(structure.table.comment)}`
+    );
+    logger.debug(`  → Comentário da tabela "${tableName}" aplicado`);
+  }
+  for (const column of structure.columns) {
+    if (!column.comment) continue;
+    await client.query(
+      `COMMENT ON COLUMN ${qualified(tableName)}.${quoteIdent(column.name)} IS ${quoteLiteral(column.comment)}`
+    );
+    logger.debug(`  → Comentário da coluna "${tableName}"."${column.name}" aplicado`);
+  }
+
+  // PK / UNIQUE / CHECK são adicionadas junto com a tabela; FKs ficam para a fase 2
+  const existingConstraints = await getExistingConstraintNames(client, tableName);
+  for (const con of structure.constraints) {
+    if (con.type === 'f') continue;
+    if (existingConstraints.has(con.name)) continue;
+    await addConstraint(client, tableName, con);
+    logger.info(`  → Constraint "${con.name}" adicionada em "${tableName}"`);
+  }
+}
+
+interface ApplyOutcome {
+  success: boolean;
+  error?: string;
+  results: TableSyncResult[];
+}
+
+function buildCreateSequenceSql(sequence: SourceSequence): string {
+  const parts: string[] = [
+    `CREATE SEQUENCE ${qualified(sequence.name)}`,
+    `AS ${sequence.dataType}`,
+    `INCREMENT BY ${sequence.increment}`,
+    `MINVALUE ${sequence.minValue}`,
+    `MAXVALUE ${sequence.maxValue}`,
+    `START WITH ${sequence.start}`,
+    `CACHE ${sequence.cache}`,
+  ];
+  parts.push(sequence.cycle ? 'CYCLE' : 'NO CYCLE');
+  return parts.join(' ');
+}
+
+async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOutcome> {
+  const { structures, sequences } = snapshot;
+  const results: TableSyncResult[] = [];
+  logger.info(`Conectando ao banco destino: ${maskConnectionString(process.env.SUPABASE_DEST_URL)}`);
+  const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+  let currentTable: string | null = null;
+  let currentStep: string | null = null;
+  let inTransaction = false;
+
+  try {
+    await dest.connect();
+    await dest.query('BEGIN');
+    inTransaction = true;
+    logger.info('Transação iniciada no banco destino (BEGIN)');
+    await dest.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(TARGET_SCHEMA)}`);
+
+    // Fase 0: sequências referenciadas por defaults de coluna e funções de trigger
+    if (sequences.length > 0) {
+      logger.info(`[Fase 0/4] Sequências (${sequences.length})`);
+      for (const seq of sequences) {
+        currentStep = `sequência "${seq.name}"`;
+        if (await tableExists(dest, TARGET_SCHEMA, seq.name)) {
+          logger.debug(`  → Sequência "${seq.name}" já existe no destino`);
+          continue;
+        }
+        await dest.query(buildCreateSequenceSql(seq));
+        if (seq.comment) {
+          await dest.query(
+            `COMMENT ON SEQUENCE ${qualified(seq.name)} IS ${quoteLiteral(seq.comment)}`
+          );
+        }
+        logger.info(`  → Sequência "${seq.name}" criada`);
+      }
+    }
+
+    // Fase 1: tabelas, colunas, comentários e constraints (exceto FK)
+    logger.info(
+      `[Fase 1/4] Tabelas, colunas, comentários e constraints (${structures.length} tabela(s))`
+    );
+    let position = 0;
+    for (const structure of structures) {
+      currentTable = structure.table.name;
+      position += 1;
+      logger.info(`[Fase 1/4] (${position}/${structures.length}) Aplicando tabela "${currentTable}"`);
+      currentStep = `tabela "${currentTable}"`;
+      await applyTable(dest, structure);
+
+      results.push({
+        table: currentTable,
+        success: true,
+        columnsCount: structure.columns.length,
+        indexesCount: structure.indexes.length,
+        triggersCount: structure.triggers.length,
+        constraintsCount: structure.constraints.length,
+      });
+    }
+
+    // Fase 2: chaves estrangeiras (depois que todas as tabelas referenciadas existem)
+    logger.info('[Fase 2/4] Chaves estrangeiras');
+    for (const structure of structures) {
+      currentTable = structure.table.name;
+      const existing = await getExistingConstraintNames(dest, currentTable);
+      for (const con of structure.constraints) {
+        if (con.type !== 'f') continue;
+        if (existing.has(con.name)) continue;
+        if (con.referencedSchema && con.referencedTable) {
+          const refExists = await tableExists(
+            dest,
+            con.referencedSchema,
+            con.referencedTable
+          );
+          if (!refExists) {
+            logger.warn(
+              `FK "${con.name}" de "${currentTable}" ignorada: tabela referenciada "${con.referencedSchema}.${con.referencedTable}" não existe no destino.`
+            );
+            continue;
+          }
+        }
+        currentStep = `FK "${con.name}" da tabela "${currentTable}"`;
+        await addConstraint(dest, currentTable, con);
+        existing.add(con.name);
+        logger.info(`  → FK "${con.name}" adicionada em "${currentTable}"`);
+      }
+    }
+
+    // Fase 3: índices
+    logger.info('[Fase 3/4] Índices');
+    for (const structure of structures) {
+      currentTable = structure.table.name;
+      for (const index of structure.indexes) {
+        currentStep = `índice "${index.name}" da tabela "${currentTable}"`;
+        await dest.query(toCreateIndexIfNotExists(index.definition));
+        logger.info(`  → Índice "${index.name}" aplicado em "${currentTable}"`);
+      }
+    }
+
+    // Fase 4: triggers (e funções de trigger)
+    logger.info('[Fase 4/4] Triggers');
+    for (const structure of structures) {
+      currentTable = structure.table.name;
+      for (const trigger of structure.triggers) {
+        if (await triggerExists(dest, currentTable, trigger.name)) {
+          logger.debug(`  → Trigger "${trigger.name}" já existe em "${currentTable}"`);
+          continue;
+        }
+        currentStep = `trigger "${trigger.name}" (função "${trigger.functionName ?? '?'}") da tabela "${currentTable}"`;
+        if (isSqlLanguageTrigger(trigger.functionLanguage)) {
+          await dest.query(trigger.functionDefinition);
+        } else {
+          const available = await ensureExternalTriggerFunction(dest, trigger);
+          if (!available) {
+            logger.warn(
+              `Trigger "${trigger.name}" de "${currentTable}" ignorado: função "${trigger.functionSchema}"."${trigger.functionName}" (linguagem ${trigger.functionLanguage}) não está disponível no destino e não pôde ser instalada automaticamente.`
+            );
+            continue;
+          }
+        }
+        await dest.query(trigger.definition);
+        logger.info(`  → Trigger "${trigger.name}" (e função) aplicado em "${currentTable}"`);
+      }
+    }
+
+    currentTable = null;
+    currentStep = null;
+    await dest.query('COMMIT');
+    inTransaction = false;
+    logger.success(
+      `Transação confirmada (COMMIT): ${structures.length} tabela(s) aplicada(s) no banco destino`
+    );
+    return { success: true, results };
+  } catch (error) {
+    if (inTransaction) {
+      try {
+        await dest.query('ROLLBACK');
+        logger.warn('Transação revertida (ROLLBACK) no banco destino');
+      } catch {
+        /* ignore */
+      }
+    }
+    const errorMessage = toMessage(error);
+    logger.error(`Falha ao aplicar ${currentStep ?? 'estrutura'}: ${errorMessage}`);
+
+    if (currentTable) {
+      const failedEntry: TableSyncResult = {
+        table: currentTable,
+        success: false,
+        columnsCount: 0,
+        indexesCount: 0,
+        triggersCount: 0,
+        constraintsCount: 0,
+        error: errorMessage,
+      };
+      const idx = results.findIndex((r) => r.table === currentTable);
+      if (idx >= 0) results[idx] = failedEntry;
+      else results.push(failedEntry);
+    }
+
+    // Tudo foi revertido: nenhuma tabela deve ser reportada como aplicada
+    for (const r of results) {
+      r.success = false;
+      if (!r.error) r.error = 'Transação revertida (rollback)';
+    }
+
+    return { success: false, error: errorMessage, results };
+  } finally {
+    try {
+      await dest.end();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Exportação de dados (tabelas com ss009.export = 1)
+// ---------------------------------------------------------------------------
+
+interface FlaggedTableRow {
+  codtable: string;
+  descricao: string | null;
+  view: number;
+}
+
+interface ResolvedExportTable {
+  codtable: string;
+  description: string | null;
+  table: string;
+}
+
+interface TableColumnMeta {
+  name: string;
+  nullable: boolean;
+  identity: string;
+  generated: string;
+  defaultExpr: string | null;
+}
+
+async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
+  const reg = await source.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
+  if (reg.rows[0]?.reg == null) {
+    throw new Error(
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas com export=1.`
+    );
+  }
+  const { rows } = await source.query(
+    `SELECT codtable AS "codtable",
+            descricao AS "descricao",
+            COALESCE("view", 0)::int AS "view"
+       FROM ${qualified('ss009')}
+      WHERE export = 1
+      ORDER BY codtable`
+  );
+  return rows as FlaggedTableRow[];
+}
+
+/**
+ * Mapeia cada registro de ss009 (export=1) para a tabela física do schema public.
+ * Regra: nome exato em minúsculas ou prefixo seguido apenas de zeros e, opcionalmente, "1"
+ * (ex.: A001 -> a0010000001, B00 -> b000000000).
+ */
+async function resolveFlaggedTables(
+  allTables: SourceTable[],
+  flagged: FlaggedTableRow[]
+): Promise<{ resolved: ResolvedExportTable[]; unresolved: FlaggedTableRow[] }> {
+  const tableNames = allTables.map((t) => t.name);
+  const available = new Set(tableNames);
+  const resolvedByTable = new Map<string, ResolvedExportTable>();
+  const unresolved: FlaggedTableRow[] = [];
+
+  for (const row of flagged) {
+    const codtable = (row.codtable ?? '').trim();
+    const lower = codtable.toLowerCase();
+    let table: string | null = null;
+
+    if (lower && available.has(lower)) {
+      table = lower;
+    } else if (lower) {
+      const candidates = tableNames.filter(
+        (name) => name.startsWith(lower) && /^0*1?$/.test(name.slice(lower.length))
+      );
+      if (candidates.length === 1) {
+        table = candidates[0];
+      } else if (candidates.length > 1) {
+        logger.warn(
+          `  Tabela "${codtable}" (ss009.export=1) ignorada: mais de uma tabela física correspondente (${candidates.join(', ')})`
+        );
+        unresolved.push(row);
+        continue;
+      }
+    }
+
+    if (!table) {
+      const viewNote = row.view ? ' (registro é uma view)' : '';
+      logger.warn(
+        `  Tabela "${codtable || '(vazio)'}" (ss009.export=1) ignorada: nenhuma tabela física correspondente no schema "${TARGET_SCHEMA}"${viewNote}`
+      );
+      unresolved.push(row);
+      continue;
+    }
+
+    if (resolvedByTable.has(table)) {
+      logger.debug(
+        `  ss009 "${codtable}" aponta para "${table}", já mapeada por "${resolvedByTable.get(table)?.codtable}"; duplicidade ignorada`
+      );
+      continue;
+    }
+
+    resolvedByTable.set(table, {
+      codtable,
+      description: row.descricao,
+      table,
+    });
+  }
+
+  return {
+    resolved: Array.from(resolvedByTable.values()).sort((a, b) => a.table.localeCompare(b.table)),
+    unresolved,
+  };
+}
+
+async function readTableColumnMeta(client: Client, tableName: string): Promise<TableColumnMeta[]> {
+  const { rows } = await client.query(
+    `SELECT a.attname AS "name",
+            NOT a.attnotnull AS "nullable",
+            a.attidentity AS "identity",
+            a.attgenerated AS "generated",
+            pg_get_expr(d.adbin, d.adrelid) AS "defaultExpr"
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE n.nspname = $1
+        AND c.relname = $2
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+      ORDER BY a.attnum`,
+    [TARGET_SCHEMA, tableName]
+  );
+  return rows as TableColumnMeta[];
+}
+
+async function readSelectedFkEdges(
+  source: Client,
+  selected: Set<string>
+): Promise<Array<{ child: string; parent: string }>> {
+  const { rows } = await source.query(
+    `SELECT c.relname AS "child", fc.relname AS "parent"
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $1
+       JOIN pg_class fc ON fc.oid = con.confrelid
+       JOIN pg_namespace fn ON fn.oid = fc.relnamespace AND fn.nspname = $1
+      WHERE con.contype = 'f'`,
+    [TARGET_SCHEMA]
+  );
+  return (rows as Array<{ child: string; parent: string }>).filter(
+    (r) => selected.has(r.child) && selected.has(r.parent)
+  );
+}
+
+/**
+ * Ordena as tabelas para inserção (pais antes dos filhos) conforme as FKs.
+ * Tabelas em ciclos são adicionadas ao final; constraints DEFERRABLE resolvem a ordem.
+ */
+function orderTablesForInsert(
+  tables: string[],
+  edges: Array<{ child: string; parent: string }>
+): string[] {
+  const selected = new Set(tables);
+  const children = new Map<string, Set<string>>();
+  const indegree = new Map<string, number>();
+  for (const table of tables) {
+    children.set(table, new Set());
+    indegree.set(table, 0);
+  }
+
+  for (const edge of edges) {
+    if (edge.child === edge.parent) continue;
+    if (!selected.has(edge.child) || !selected.has(edge.parent)) continue;
+    const list = children.get(edge.parent) as Set<string>;
+    if (list.has(edge.child)) continue;
+    list.add(edge.child);
+    indegree.set(edge.child, (indegree.get(edge.child) ?? 0) + 1);
+  }
+
+  const queue = tables.filter((t) => (indegree.get(t) ?? 0) === 0).sort();
+  const ordered: string[] = [];
+  while (queue.length > 0) {
+    const current = queue.shift() as string;
+    ordered.push(current);
+    const next = Array.from(children.get(current) ?? []).sort();
+    for (const child of next) {
+      const remaining = (indegree.get(child) ?? 0) - 1;
+      indegree.set(child, remaining);
+      if (remaining === 0) queue.push(child);
+    }
+    queue.sort();
+  }
+
+  if (ordered.length < tables.length) {
+    const orderedSet = new Set(ordered);
+    const cyclic = tables.filter((t) => !orderedSet.has(t)).sort();
+    logger.debug(
+      `  → Dependências cíclicas entre ${cyclic.length} tabela(s); ordem será resolvida pelas constraints DEFERRABLE`
+    );
+    ordered.push(...cyclic);
+  }
+
+  return ordered;
+}
+
+async function copyTableData(
+  source: Client,
+  dest: Client,
+  tableName: string,
+  columns: string[]
+): Promise<number> {
+  const columnList = columns.map(quoteIdent).join(', ');
+  const sourceStream = source.query(
+    copyTo(`COPY (SELECT ${columnList} FROM ${qualified(tableName)}) TO STDOUT`)
+  );
+  const destStream = dest.query(
+    copyFrom(`COPY ${qualified(tableName)} (${columnList}) FROM STDIN`)
+  );
+  await pipeline(sourceStream, destStream);
+  return typeof destStream.rowCount === 'number' ? destStream.rowCount : 0;
+}
+
+/**
+ * Após copiar os dados, avança as sequências das colunas IDENTITY/serial e das colunas
+ * com default nextval(...) para o maior valor existente na tabela destino.
+ */
+async function adjustSequencesForTable(dest: Client, tableName: string): Promise<void> {
+  const meta = await readTableColumnMeta(dest, tableName);
+  const { rows: ownedRows } = await dest.query(
+    `SELECT a.attname AS "column",
+            s.relname AS "sequence"
+       FROM pg_attribute a
+       JOIN pg_class c ON c.oid = a.attrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_depend dep
+         ON dep.classid = 'pg_class'::regclass
+        AND dep.refclassid = 'pg_class'::regclass
+        AND dep.refobjid = c.oid
+        AND dep.refobjsubid = a.attnum
+        AND dep.deptype IN ('a', 'i')
+       JOIN pg_class s ON s.oid = dep.objid AND s.relkind = 'S'
+      WHERE n.nspname = $1
+        AND c.relname = $2
+        AND a.attnum > 0
+        AND NOT a.attisdropped`,
+    [TARGET_SCHEMA, tableName]
+  );
+
+  const targets = new Map<string, Set<string>>();
+  const addTarget = (sequence: string, column: string): void => {
+    const columns = targets.get(sequence) ?? new Set<string>();
+    columns.add(column);
+    targets.set(sequence, columns);
+  };
+
+  const ownedByColumn = new Map<string, string>();
+  for (const row of ownedRows as Array<{ column: string; sequence: string }>) {
+    ownedByColumn.set(row.column, row.sequence);
+    addTarget(row.sequence, row.column);
+  }
+  for (const column of meta) {
+    if (!column.defaultExpr) continue;
+    if (column.identity === 'a' || column.identity === 'd') continue;
+    for (const sequence of extractReferencedSequences(column.defaultExpr)) {
+      if (!ownedByColumn.has(column.name)) addTarget(sequence, column.name);
+    }
+  }
+
+  for (const [sequence, columns] of targets) {
+    const exists = await dest.query('SELECT to_regclass($1) AS reg', [qualified(sequence)]);
+    if (exists.rows[0]?.reg == null) {
+      logger.debug(`  → Sequência "${sequence}" não existe no destino; ajuste ignorado`);
+      continue;
+    }
+    let max: bigint | null = null;
+    for (const column of columns) {
+      const { rows } = await dest.query(
+        `SELECT max(${quoteIdent(column)})::text AS "value" FROM ${qualified(tableName)}`
+      );
+      const value = rows[0]?.value as string | null | undefined;
+      if (value == null) continue;
+      let parsed: bigint;
+      try {
+        parsed = BigInt(value);
+      } catch {
+        continue;
+      }
+      if (max === null || parsed > max) max = parsed;
+    }
+    if (max === null) continue;
+    await dest.query('SELECT setval($1::regclass, $2::bigint, true)', [
+      qualified(sequence),
+      max.toString(),
+    ]);
+    logger.debug(
+      `  → Sequência "${sequence}" ajustada para ${max.toString()} (tabela "${tableName}")`
+    );
+  }
+}
+
+/**
+ * Exporta os dados das tabelas marcadas com export=1 em public.ss009 do banco fonte
+ * para o banco destino. As tabelas selecionadas têm os dados existentes substituídos
+ * dentro de uma única transação no destino.
+ */
+export async function directExportDataFromSourceToDest(
+  tableNames?: string[],
+  options: DataExportOptions = {}
+): Promise<DataExportResult> {
+  let source: Client | null = null;
+  let dest: Client | null = null;
+  let inTransaction = false;
+  let flaggedTables = 0;
+  let resolvedTables = 0;
+  let selectedTables = 0;
+  let unresolvedTables = 0;
+  let currentStep = 'preparação da exportação de dados';
+  let currentTable: ResolvedExportTable | null = null;
+  const results: TableDataResult[] = [];
+
+  try {
+    logger.info('Exportação de dados: conectando ao banco fonte');
+    logger.info(
+      `Exportação de dados: banco fonte: ${maskConnectionString(process.env.SUPABASE_SOURCE_URL)}`
+    );
+    source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+    await source.connect();
+    await source.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+
+    logger.info('Exportação de dados: consultando registros com export=1 em "public.ss009"');
+    const flagged = await readFlaggedTables(source);
+    flaggedTables = flagged.length;
+    const allTables = await readSourceTables(source);
+    currentStep = 'resolução das tabelas marcadas com export=1';
+    const { resolved, unresolved } = await resolveFlaggedTables(allTables, flagged);
+    resolvedTables = resolved.length;
+    unresolvedTables = unresolved.length;
+    logger.info(
+      `Tabelas com ss009.export=1: ${flagged.length} registro(s); ${resolved.length} tabela(s) física(s) resolvida(s); ${unresolved.length} ignorada(s) sem tabela física`
+    );
+
+    let selected = resolved;
+    if (tableNames && tableNames.length > 0) {
+      const wanted = Array.from(new Set(tableNames.map((n) => n.trim()).filter(Boolean)));
+      const wantedSet = new Set(wanted);
+      selected = resolved.filter((t) => wantedSet.has(t.table));
+      if (options.warnUnselected) {
+        const resolvedSet = new Set(resolved.map((t) => t.table));
+        for (const name of wanted) {
+          if (!resolvedSet.has(name)) {
+            logger.warn(
+              `  Tabela "${name}" solicitada no filtro não será exportada: não está marcada com ss009.export=1 ou não foi resolvida`
+            );
+          }
+        }
+      }
+      logger.info(
+        `Filtro de dados: ${selected.length} de ${resolved.length} tabela(s) marcada(s) com export=1 selecionada(s)`
+      );
+    }
+    selectedTables = selected.length;
+
+    if (selected.length === 0) {
+      await source.query('ROLLBACK');
+      const message =
+        'Nenhuma tabela marcada com ss009.export=1 foi selecionada para exportação de dados';
+      logger.warn(message);
+      return {
+        success: true,
+        message,
+        flaggedTables,
+        resolvedTables,
+        selectedTables: 0,
+        copiedTables: 0,
+        skippedTables: 0,
+        unresolvedTables,
+        rowsCopied: 0,
+        results: [],
+      };
+    }
+
+    logger.info(
+      `Exportação de dados: banco destino: ${maskConnectionString(process.env.SUPABASE_DEST_URL)}`
+    );
+    dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+    await dest.connect();
+    await dest.query('BEGIN');
+    inTransaction = true;
+    logger.info('Exportação de dados: transação iniciada no banco destino (BEGIN)');
+    await dest.query('SET CONSTRAINTS ALL DEFERRED');
+
+    const selectedSet = new Set(selected.map((t) => t.table));
+    currentStep = 'ordenação das tabelas por dependências (FKs)';
+    const edges = await readSelectedFkEdges(source, selectedSet);
+    const orderedNames = orderTablesForInsert(
+      selected.map((t) => t.table),
+      edges
+    );
+    const infoByTable = new Map(selected.map((t) => [t.table, t]));
+    const ordered: ResolvedExportTable[] = orderedNames
+      .map((name) => infoByTable.get(name))
+      .filter((item): item is ResolvedExportTable => Boolean(item));
+
+    interface PlannedCopy {
+      info: ResolvedExportTable;
+      columns: string[];
+    }
+    const planned: PlannedCopy[] = [];
+    for (const info of ordered) {
+      currentTable = info;
+      currentStep = `verificação da tabela "${info.table}" no destino`;
+      if (!(await tableExists(dest, TARGET_SCHEMA, info.table))) {
+        const reason = 'tabela não existe no banco destino (execute a sincronização de estrutura primeiro)';
+        results.push({
+          table: info.table,
+          codtable: info.codtable,
+          description: info.description,
+          success: false,
+          skipped: true,
+          reason,
+        });
+        logger.warn(`  Tabela "${info.table}" (ss009 "${info.codtable}") ignorada: ${reason}`);
+        continue;
+      }
+
+      const sourceColumns = await readTableColumnMeta(source, info.table);
+      const destColumns = await readTableColumnMeta(dest, info.table);
+      const copyColumns = sourceColumns
+        .filter((c) => c.generated === '')
+        .map((c) => c.name);
+      if (copyColumns.length === 0) {
+        throw new Error(`tabela "${info.table}" não possui colunas copiáveis na origem`);
+      }
+
+      const destByName = new Map(destColumns.map((c) => [c.name, c]));
+      const missingInDest = copyColumns.filter((c) => !destByName.has(c));
+      if (missingInDest.length > 0) {
+        throw new Error(
+          `tabela destino "${info.table}" não possui a(s) coluna(s) da origem: ${missingInDest.join(', ')}`
+        );
+      }
+      const copySet = new Set(copyColumns);
+      const blockingExtra = destColumns.filter(
+        (c) =>
+          !copySet.has(c.name) &&
+          c.generated === '' &&
+          c.identity === '' &&
+          !c.nullable &&
+          !c.defaultExpr
+      );
+      if (blockingExtra.length > 0) {
+        throw new Error(
+          `tabela destino "${info.table}" possui coluna(s) obrigatória(s) sem default ausente(s) na origem: ${blockingExtra
+            .map((c) => c.name)
+            .join(', ')}`
+        );
+      }
+
+      planned.push({ info, columns: copyColumns });
+    }
+
+    currentTable = null;
+    logger.info(
+      `Exportação de dados: ${planned.length} tabela(s) pronta(s) para cópia; desativando triggers de usuário no destino`
+    );
+    // Triggers de usuário (auditoria, validações, funções auxiliares) não devem executar
+    // durante a carga dos dados: a cópia precisa ser fiel aos dados da origem.
+    for (const item of planned) {
+      currentTable = item.info;
+      currentStep = `desativação dos triggers de usuário da tabela "${item.info.table}" no destino`;
+      await dest.query(`ALTER TABLE ${qualified(item.info.table)} DISABLE TRIGGER USER`);
+    }
+    logger.info(
+      `Exportação de dados: triggers de usuário desativados em ${planned.length} tabela(s) do destino`
+    );
+
+    currentTable = null;
+    logger.info(
+      `Exportação de dados: removendo dados existentes no destino nas ${planned.length} tabela(s) selecionada(s)`
+    );
+    for (const item of [...planned].reverse()) {
+      currentTable = item.info;
+      currentStep = `remoção dos dados existentes da tabela "${item.info.table}"`;
+      const { rows } = await dest.query(
+        `SELECT EXISTS (SELECT 1 FROM ${qualified(item.info.table)} LIMIT 1) AS has_rows`
+      );
+      if (rows[0]?.has_rows) {
+        await dest.query(`DELETE FROM ${qualified(item.info.table)}`);
+        logger.info(`  → Dados existentes removidos de "${item.info.table}"`);
+      } else {
+        logger.debug(`  → Tabela "${item.info.table}" sem dados no destino`);
+      }
+    }
+
+    logger.info(`[Fase Dados] Copiando ${planned.length} tabela(s) da origem para o destino`);
+    let copiedTables = 0;
+    let rowsCopied = 0;
+    let position = 0;
+    for (const item of planned) {
+      position += 1;
+      currentTable = item.info;
+      currentStep = `cópia dos dados da tabela "${item.info.table}"`;
+      logger.info(
+        `[Dados ${position}/${planned.length}] Copiando "${item.info.table}" (ss009 "${item.info.codtable}")`
+      );
+      const startedAt = Date.now();
+      const rows = await copyTableData(source, dest, item.info.table, item.columns);
+      await adjustSequencesForTable(dest, item.info.table);
+      copiedTables += 1;
+      rowsCopied += rows;
+      results.push({
+        table: item.info.table,
+        codtable: item.info.codtable,
+        description: item.info.description,
+        success: true,
+        rowsCopied: rows,
+      });
+      logger.success(
+        `  → "${item.info.table}": ${rows} linha(s) copiada(s) em ${Date.now() - startedAt}ms`
+      );
+    }
+
+    currentTable = null;
+    currentStep = 'validação das constraints diferidas no destino (SET CONSTRAINTS ALL IMMEDIATE)';
+    logger.info('Exportação de dados: validando constraints diferidas (SET CONSTRAINTS ALL IMMEDIATE)');
+    await dest.query('SET CONSTRAINTS ALL IMMEDIATE');
+
+    logger.info(
+      `Exportação de dados: reativando triggers de usuário no destino (${planned.length} tabela(s))`
+    );
+    for (const item of planned) {
+      currentTable = item.info;
+      currentStep = `reativação dos triggers de usuário da tabela "${item.info.table}" no destino`;
+      await dest.query(`ALTER TABLE ${qualified(item.info.table)} ENABLE TRIGGER USER`);
+    }
+    logger.info(
+      `Exportação de dados: triggers de usuário reativados em ${planned.length} tabela(s) do destino`
+    );
+
+    currentTable = null;
+    currentStep = 'confirmação da transação de dados';
+    await dest.query('COMMIT');
+    inTransaction = false;
+    logger.info('Exportação de dados: transação confirmada no banco destino (COMMIT)');
+    try {
+      await source.query('ROLLBACK');
+    } catch {
+      /* ignore */
+    }
+
+    const skippedTables = results.filter((r) => r.skipped).length;
+    const message = `Exportação de dados concluída: ${copiedTables} tabela(s) copiada(s), ${rowsCopied} linha(s), ${skippedTables} ignorada(s) no destino, ${unresolvedTables} sem tabela física`;
+    logger.success(message);
+    return {
+      success: true,
+      message,
+      flaggedTables,
+      resolvedTables,
+      selectedTables,
+      copiedTables,
+      skippedTables,
+      unresolvedTables,
+      rowsCopied,
+      results,
+    };
+  } catch (error) {
+    if (inTransaction && dest) {
+      try {
+        await dest.query('ROLLBACK');
+        logger.warn('Exportação de dados: transação revertida no banco destino (ROLLBACK)');
+      } catch {
+        /* ignore */
+      }
+    }
+    if (source) {
+      try {
+        await source.query('ROLLBACK');
+      } catch {
+        /* ignore */
+      }
+    }
+    const errorMessage = toMessage(error);
+    logger.error(`Falha ao exportar dados (${currentStep}): ${errorMessage}`);
+    if (currentTable && !results.some((r) => r.table === currentTable?.table && r.success)) {
+      results.push({
+        table: currentTable.table,
+        codtable: currentTable.codtable,
+        description: currentTable.description,
+        success: false,
+        error: errorMessage,
+      });
+    }
+    for (const result of results) {
+      if (result.skipped) continue;
+      result.success = false;
+      if (!result.error) result.error = 'Transação de dados revertida (rollback)';
+    }
+    return {
+      success: false,
+      message: 'Erro na exportação de dados (transação revertida)',
+      error: errorMessage,
+      flaggedTables,
+      resolvedTables,
+      selectedTables,
+      copiedTables: 0,
+      skippedTables: results.filter((r) => r.skipped).length,
+      unresolvedTables,
+      rowsCopied: 0,
+      results,
+    };
+  } finally {
+    if (source) {
+      try {
+        await source.end();
+        logger.debug('Exportação de dados: conexão com o banco fonte encerrada');
+      } catch {
+        /* ignore */
+      }
+    }
+    if (dest) {
+      try {
+        await dest.end();
+        logger.debug('Exportação de dados: conexão com o banco destino encerrada');
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API pública (mantém os nomes usados pelo CLI)
+// ---------------------------------------------------------------------------
+
+function logDataPhaseResult(data: DataExportResult): void {
+  logger.info(
+    `Dados (ss009.export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
+      `${data.skippedTables} ignorada(s), ${data.unresolvedTables} sem tabela física`
+  );
+}
+
+async function runDataExportForStructures(
+  snapshot: SourceSnapshot
+): Promise<DataExportResult> {
+  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.export=1)');
+  return directExportDataFromSourceToDest(
+    snapshot.structures.map((s) => s.table.name),
+    { warnUnselected: false }
+  );
+}
+
+async function applySchema(
+  tableNames: string[] | undefined,
+  successMessage: string
+): Promise<SyncResult> {
+  try {
+    const snapshot = await readSourceStructures(tableNames);
+    const outcome = await applyStructuresToDest(snapshot);
+    if (!outcome.success) {
+      return {
+        success: false,
+        message: 'Erro na sincronizacao direta banco-a-banco (transacao revertida)',
+        error: outcome.error,
+        results: outcome.results,
+      };
+    }
+    logger.success(
+      `${successMessage}: ${snapshot.structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) processada(s)`
+    );
+
+    const data = await runDataExportForStructures(snapshot);
+    logDataPhaseResult(data);
+    if (!data.success) {
+      return {
+        success: false,
+        message: `${successMessage}: estrutura aplicada, mas falhou a exportação de dados`,
+        error: data.error,
+        tablesProcessed: snapshot.structures.length,
+        results: outcome.results,
+        data,
+      };
+    }
+
+    return {
+      success: true,
+      message: successMessage,
+      tablesProcessed: snapshot.structures.length,
+      results: outcome.results,
+      data,
+    };
+  } catch (error) {
+    const message = toMessage(error);
+    logger.error(`Erro na sincronizacao direta banco-a-banco: ${message}`);
+    return {
+      success: false,
+      message: 'Erro na sincronizacao direta banco-a-banco',
+      error: message,
+      results: [],
+    };
+  }
+}
+
+/**
+ * Lê a estrutura (DDL) do banco fonte, aplica no banco destino e exporta os dados
+ * das tabelas marcadas com export=1 em public.ss009.
+ */
+export async function directExportFromSourceToDest(tableNames?: string[]): Promise<SyncResult> {
+  return applySchema(tableNames, 'Exportacao direta banco-a-banco concluida');
+}
+
+/**
+ * Aplica no banco destino a estrutura do banco fonte (e dados com ss009.export=1),
+ * opcionalmente filtrando por tabelas.
+ */
+export async function directImportFromSourceToDest(tableNames?: string[]): Promise<SyncResult> {
+  return applySchema(tableNames, 'Importacao direta banco-a-banco concluida');
+}
+
+/**
+ * Sincronização completa: lê a estrutura do banco fonte, aplica no banco destino
+ * e exporta os dados das tabelas marcadas com export=1 em public.ss009.
+ */
+export async function directSyncFromSourceToDest(tableNames?: string[]): Promise<SyncResult> {
+  try {
+    logger.info('Iniciando sincronizacao direta banco-a-banco');
+
+    logger.info('Fase 1/3: Lendo estrutura do banco fonte');
+    const snapshot = await readSourceStructures(tableNames);
+    const structures = snapshot.structures;
+    logger.success(
+      `Fase 1/3 concluida: ${structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) lida(s) do banco fonte`
+    );
+
+    logger.info('Fase 2/3: Aplicando estrutura no banco destino');
+    const outcome = await applyStructuresToDest(snapshot);
+    if (!outcome.success) {
+      return {
+        success: false,
+        message: 'Erro na sincronizacao direta banco-a-banco (transacao revertida)',
+        error: outcome.error,
+        results: outcome.results,
+      };
+    }
+    logger.success(
+      `Fase 2/3 concluida: ${structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) aplicada(s) no banco destino`
+    );
+
+    logger.info('Fase 3/3: Exportando dados das tabelas marcadas com ss009.export=1');
+    const data = await runDataExportForStructures(snapshot);
+    logDataPhaseResult(data);
+    if (!data.success) {
+      return {
+        success: false,
+        message: 'Sincronizacao direta banco-a-banco: estrutura aplicada, mas falhou a exportação de dados',
+        error: data.error,
+        tablesProcessed: structures.length,
+        exportedTables: structures.length,
+        importedTables: structures.length,
+        results: outcome.results,
+        data,
+      };
+    }
+    logger.success(`Fase 3/3 concluida: exportação de dados concluída`);
+
+    return {
+      success: true,
+      message: 'Sincronizacao direta banco-a-banco concluida com sucesso',
+      tablesProcessed: structures.length,
+      exportedTables: structures.length,
+      importedTables: structures.length,
+      results: outcome.results,
+      data,
+    };
+  } catch (error) {
+    const message = toMessage(error);
+    logger.error(`Erro na sincronizacao direta banco-a-banco: ${message}`);
+    return {
+      success: false,
+      message: 'Erro na sincronizacao direta banco-a-banco',
+      error: message,
+      results: [],
+    };
+  }
+}

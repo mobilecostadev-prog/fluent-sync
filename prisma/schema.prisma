@@ -1,0 +1,107 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DB_URL")
+}
+
+// Tabela principal - mapeia ss009 (Tabelas do dicionário de dados)
+model TableDefinition {
+  id        String    @id @default(uuid())
+  name      String    @unique
+  comment   String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime @updatedAt
+  
+  // Relacionamento com campos
+  fields    FieldDefinition[]
+  indexes   IndexDefinition[]
+  triggers  TriggerDefinition[]
+  constraints ConstraintDefinition[]
+}
+
+// Campos/Colunas - mapeia ss012 (Campos do dicionário)
+model FieldDefinition {
+  id          String   @id @default(uuid())
+  table       TableDefinition @relation(fields: [tableId], references: [id])
+  tableId     String
+  name        String
+  type        String   // varchar, integer, text, boolean, etc.
+  size        Int?
+  precision   Int?
+  nullable    Boolean  @default(false)
+  default     String?
+  isPrimaryKey Boolean  @default(false)
+  isUnique    Boolean  @default(false)
+  comment     String?
+  order       Int  @default(0)
+  createdAt   DateTime @default(now())
+}
+
+// Índices - mapeia ss013 (Índices do dicionário)
+model IndexDefinition {
+  id         String   @id @default(uuid())
+  table      TableDefinition @relation(fields: [tableId], references: [id])
+  tableId    String
+  name       String
+  columns    String
+  isUnique   Boolean  @default(false)
+  condition  String?  // WHERE clause parcial
+  createdAt  DateTime @default(now())
+}
+
+// Triggers/Procedimentos - mapeia ss036 (Triggers/Procedures)
+model TriggerDefinition {
+  id          String   @id @default(uuid())
+  table       TableDefinition @relation(fields: [tableId], references: [id])
+  tableId     String
+  name        String
+  kind        String   // 'BEFORE INSERT', 'AFTER UPDATE', etc.
+  statement   String   // Corpo do trigger/procedure
+  timing      String   // 'BEFORE' | 'AFTER'
+  createdAt   DateTime @default(now())
+}
+
+// Constraints - chaves estrangeiras, primárias, únicas
+model ConstraintDefinition {
+  id           String   @id @default(uuid())
+  table        TableDefinition @relation(fields: [tableId], references: [id])
+  tableId      String
+  name         String
+  type         String   // 'PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE', 'CHECK'
+  columns      String
+  referencedTable String?
+  onUpdate     String?  // CASCADE, SET NULL, NO ACTION
+  onDelete     String?  // CASCADE, SET NULL, NO ACTION
+  createdAt    DateTime @default(now())
+}
+
+// Configurações de ambiente
+model EnvironmentConfig {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  value       String
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+// Migração versionada history
+model MigrationHistory {
+  id        String   @id @default(uuid())
+  version   String   @unique
+  appliedAt DateTime @default(now())
+  checksum   String?
+}
+
+// Configurações do Supabase
+model SupabaseConfiguration {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  source_url  String
+  destination_url String
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
