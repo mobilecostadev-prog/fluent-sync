@@ -636,21 +636,30 @@ async function readSourceStructures(
   tableNames?: string[],
   destClient?: Client
 ): Promise<SourceSnapshot> {
-  logger.info(`Conectando ao banco fonte: ${maskConnectionString(process.env.SUPABASE_SOURCE_URL)}`);
   const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
   await source.connect();
-  logger.debug('Conexão com o banco fonte estabelecida');
+  logger.debug('Conexão com o banco fonte estabelecida (apenas para ss009/se necessário)');
+  // Definir qual cliente usar para ler estrutura/tabelas
+  const structureClient = destClient || source;
   try {
-    const tables = await readSourceTables(source);
-    logger.info(`Banco fonte: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`);
+    // Ler tabela(s) do destino quando destClient fornecido, senão do fonte
+    const tables = await readSourceTables(structureClient);
+    const sourceTableNames = tables.map((t) => t.name);
+    logger.info(
+      `Banco ${structureClient === source ? 'fonte' : 'destino'}: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`
+    );
 
     let selected = tables;
+    // Quando lendo do destino e ele está vazio (ex.: após drop:database),
+    // não lançamos erro - permitimos estrutura vazia para que o sync possa
+    // ser concluído com mensagem informativa em vez de falhar totalmente.
+    const destinationEmpty = !destClient && structureClient !== source;
     if (tableNames && tableNames.length > 0) {
       const requested = Array.from(new Set(tableNames.map((n) => n.trim()).filter(Boolean)));
       const available = new Set(tables.map((t) => t.name));
       const missing = requested.filter((n) => !available.has(n));
-      if (missing.length > 0) {
-        const message = `Tabelas não encontradas no schema "${TARGET_SCHEMA}" do banco fonte: ${missing.join(', ')}`;
+      if (missing.length > 0 && !destinationEmpty) {
+        const message = `Tabelas não encontradas no schema "${TARGET_SCHEMA}" do banco ${structureClient === source ? 'fonte' : 'destino'}: ${missing.join(', ')}`;
         logger.error(message);
         throw new Error(message);
       }
@@ -685,8 +694,8 @@ async function readSourceStructures(
     let index = 0;
     for (const table of selected) {
       index += 1;
-      logger.info(`Lendo tabela "${table.name}" (${index}/${selected.length})`);
-      const structure = await readTableStructure(source, table);
+      logger.info(`Lendo estrutura da tabela "${table.name}" (${index}/${selected.length})`);
+      const structure = await readTableStructure(structureClient, table);
       logger.info(
         `  → "${table.name}": ${structure.columns.length} coluna(s), ${structure.constraints.length} constraint(s), ` +
           `${structure.indexes.length} índice(s), ${structure.triggers.length} trigger(s)`
@@ -698,7 +707,8 @@ async function readSourceStructures(
     // Sequências necessárias: referenciadas por defaults de coluna não convertidos em IDENTITY
     // e por funções de trigger (nextval/currval/setval). Sequências de colunas IDENTITY/serial
     // são criadas automaticamente pela própria coluna e não entram aqui.
-    const allSequences = await readSequences(source);
+    // Ler sequências do destino quando estrutura vinda do destino, senão do fonte
+    const allSequences = await readSequences(structureClient);
     const sequenceByName = new Map(allSequences.map((seq) => [seq.name, seq]));
     const identityOwned = new Set<string>();
     for (const structure of structures) {
@@ -1937,10 +1947,30 @@ function logDataPhaseResult(data: DataExportResult): void {
 async function runDataExportForStructures(
   snapshot: SourceSnapshot
 ): Promise<DataExportResult> {
+  // Se não há estruturas (tabelas) no destino, não há o que exportar dados
+  // Isso ocorre quando o destino está vazio (ex.: após drop:database)
+  if (snapshot.structures.length === 0) {
+    logger.warn('Exportação de dados: pulando fase de dados - banco destino não possui tabelas (estrutura vazia)');
+    return {
+      success: true,
+      message: 'Fase de dados pulada: banco destino vazio (nenhuma tabela para exportar)',
+      copiedTables: 0,
+      rowsCopied: 0,
+      skippedTables: 0,
+      unresolvedTables: 0,
+      flaggedTables: 0,
+      resolvedTables: 0,
+      selectedTables: 0,
+      results: [],
+    };
+  }
+
   logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.export=1)');
+  // Exportar dados do banco fonte (flaggedFromDest=false)
+  // Isso lê ss009 do fonte para determinar tabelas com export=1
   return directExportDataFromSourceToDest(
     snapshot.structures.map((s) => s.table.name),
-    { warnUnselected: false, flaggedFromDest: true }
+    { warnUnselected: false, flaggedFromDest: false }
   );
 }
 
