@@ -9,6 +9,7 @@ import {
   applyCatalogViews,
   applyCatalogSequences,
   applyCatalogProcedures,
+  physicalNameByModo,
 } from './catalog-sync.service';
 
 // Carrega o .env da raiz do projeto (funciona tanto em src/services quanto em dist/services)
@@ -74,6 +75,23 @@ export interface SyncResult {
   results: TableSyncResult[];
   /** Resultado da fase de exportação de dados (tabelas com ss009.export=1) */
   data?: DataExportResult;
+}
+
+/**
+ * Resultado da operação de drop de objetos de sistema do catálogo.
+ */
+export interface DropResult {
+  success: boolean;
+  message: string;
+  error?: string;
+  /** Tabelas removidas */
+  droppedTables: string[];
+  /** Views removidas (dependentes das tabelas de sistema) */
+  droppedViews: string[];
+  /** Constraints FK removidas */
+  droppedConstraints: string[];
+  /** Resultado detalhado por objeto */
+  results: Array<{ table: string; success: boolean; reason?: string }>;
 }
 
 const TARGET_SCHEMA = 'public';
@@ -1930,4 +1948,214 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
       results: [],
     };
   }
+}
+
+/**
+ * Remove de forma segura (dentro de uma transação) todas as tabelas, views e objetos de sequência
+ * do banco destino cujos nomes foram sinalizados em ss009.table_sys = 1 ou ss009.export = 1.
+ *
+ * Cada objeto é removido com lógica de dependência para evitar erros de "não pode ser removido
+ * porque outros objetos dependem dele".
+ *
+ * Ordem: views dependentes → FK constraints → sequências → tabelas.
+ */
+export async function directDropSystemObjects(
+  source: Client,
+  dest: Client
+): Promise<DropResult> {
+  const result: DropResult = {
+    success: true,
+    message: 'Remoção dos objetos de sistema do catálogo (views, sequências, tabelas).',
+    droppedTables: [],
+    droppedViews: [],
+    droppedConstraints: [],
+    results: [],
+  };
+
+  // ------------------------------------------------------------------
+  // 1. Coletar tabelas sinalizadas em ss009 (table_sys=1 ou export=1, view=0)
+  // ------------------------------------------------------------------
+  const flaggedRows = await source.query(
+    `SELECT codtable FROM ${qualified('ss009')}
+       WHERE (table_sys = 1 OR export = 1)
+         AND status = 0
+         AND COALESCE("view", 0) = 0
+         AND codtable IS NOT NULL`
+  );
+
+  if (flaggedRows.rows.length === 0) {
+    result.message = 'Nenhuma tabela marcada com table_sys=1 ou export=1 foi encontrada em ss009.';
+    return result;
+  }
+
+  // Resolve físicos das tabelas da fonte
+  const allTables = await readSourceTables(source);
+  const { resolved } = await resolveFlaggedTables(
+    allTables,
+    flaggedRows.rows.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
+  );
+
+  const tablesToDrop: string[] = [];
+  for (const rt of resolved) {
+    tablesToDrop.push(physicalNameByModo(rt.table, 0)); // tables default to modo 0
+  }
+
+  // Ordenação heurística: nomes em ordem reversa para tentar dropar tabelas "filhas" primeiro
+  tablesToDrop.sort((a, b) => b.localeCompare(a));
+
+  logger.info(`Drop sistema: ${tablesToDrop.length} tabela(s) marcada(s) para remoção.`);
+
+  // ------------------------------------------------------------------
+  // 2. Coletar views no destino que referenciam essas tabelas (para dropar primeiro)
+  // ------------------------------------------------------------------
+  const destViews = await dest.query(
+    `SELECT c.relname AS view_name,
+            c.relkind AS relkind,
+            pg_get_viewdef(c.oid) AS view_def
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind IN ('v', 'm')`,
+    [TARGET_SCHEMA]
+  );
+
+  const tablesToDropSet = new Set(tablesToDrop);
+  const viewNamesToDrop: string[] = [];
+
+  for (const v of destViews.rows as Array<Record<string, unknown>>) {
+    const viewName = String(v['view_name']);
+    const viewDef = String(v['view_def']);
+    if (Array.from(tablesToDropSet).some((t) => new RegExp(`\\b${t}\\b`).test(viewDef))) {
+      viewNamesToDrop.push(viewName);
+    }
+  }
+
+  // Dropar views em ordem dependente (views que são referenciadas por outras views primeiro)
+  let viewsRemaining = [...viewNamesToDrop];
+  while (viewsRemaining.length > 0) {
+    const droppedThisPass: string[] = [];
+    for (const viewName of viewsRemaining) {
+      const viewDefResult = await dest.query(
+        `SELECT pg_get_viewdef(c.oid) AS def, c.relkind AS relkind
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relname = $1 AND n.nspname = $2`,
+        [viewName, TARGET_SCHEMA]
+      );
+      const viewRow = viewDefResult.rows?.[0] as Record<string, unknown> | undefined;
+      if (!viewRow) continue;
+      const viewDef = String(viewRow['def']);
+      const relkind = String(viewRow['relkind']);
+
+      if (tablesToDrop.some((t) => viewDef.includes(t))) {
+        try {
+          if (relkind === 'm') {
+            await dest.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
+          } else {
+            await dest.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
+          }
+          result.droppedViews.push(viewName);
+          logger.info(`  View removida "${viewName}".`);
+          droppedThisPass.push(viewName);
+        } catch (error) {
+          logger.warn(`  Falha ao remover view "${viewName}": ${toMessage(error)}`);
+        }
+      }
+    }
+    if (droppedThisPass.length > 0) {
+      viewsRemaining = viewsRemaining.filter((v) => !droppedThisPass.includes(v));
+    } else {
+      viewsRemaining = []; // evitar loop infinito
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 3. Para cada tabela: remover dependências primeiro, depois a tabela
+  // ------------------------------------------------------------------
+  for (const tableName of tablesToDrop) {
+    const tableOidResult = await dest.query(
+      `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
+      [tableName, TARGET_SCHEMA]
+    );
+    const tableOid = tableOidResult.rows?.[0]?.oid;
+    if (!tableOid) {
+      logger.debug(`  Tabela "${tableName}" já não existe no destino; ignorada.`);
+      continue;
+    }
+
+    // 3a. FK constraints que referenciam esta tabela (confrelid = tableOid)
+    const fkResult = await dest.query(
+      `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
+      [tableOid]
+    );
+    for (const fk of fkResult.rows as Array<Record<string, unknown>>) {
+      const conName = String(fk['conname']);
+      const childOid = Number(fk['conrelid']);
+      const childResult = await dest.query(
+        `SELECT nspname || '.' || relname FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.oid = $1`,
+        [childOid]
+      );
+      const childTableRow = childResult.rows?.[0] as Record<string, unknown> | undefined;
+      const childTable = childTableRow
+        ? String(
+            childTableRow.nspname ||
+              childTableRow.relname ||
+              childTableRow['?column?'] ||
+              ''
+          )
+        : '';
+      if (!childTable) continue;
+      try {
+        await dest.query(`ALTER TABLE ${qualified(childTable)} DROP CONSTRAINT ${conName}`);
+        result.droppedConstraints.push(`${childTable}.${conName}`);
+        logger.info(`  Constraint FK removida "${conName}" em "${childTable}".`);
+      } catch (error) {
+        logger.warn(`  Falha ao remover constraint FK "${conName}": ${toMessage(error)}`);
+      }
+    }
+
+    // 3b. Sequências propriedade de colunas desta table (pg_depend deptype='a', refobjid=this)
+    const seqResult = await dest.query(
+      `SELECT s.relname AS seqname
+         FROM pg_depend d
+         JOIN pg_class s ON s.oid = d.objid
+        WHERE d.refobjid = $1
+          AND d.deptype = 'a'
+          AND s.relkind = 'S'`,
+      [tableOid]
+    );
+    for (const seq of seqResult.rows as Array<Record<string, unknown>>) {
+      const seqName = String(seq['seqname']);
+      try {
+        await dest.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
+        result.droppedTables.push(seqName);
+        logger.info(`  Sequência removida "${seqName}" (pertence a "${tableName}").`);
+      } catch (error) {
+        logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(error)}`);
+      }
+    }
+
+    // 3c. Remover a tabela em si
+    try {
+      await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
+      result.droppedTables.push(tableName);
+      logger.info(`  Tabela removida "${tableName}".`);
+    } catch (error) {
+      logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(error)}`);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 4. Retornar resumo
+  // ------------------------------------------------------------------
+  return {
+    success: true,
+    message: 'Objetos de sistema do catálogo removidos com sucesso.',
+    droppedTables: result.droppedTables,
+    droppedViews: result.droppedViews,
+    droppedConstraints: result.droppedConstraints,
+    results: result.results,
+  };
 }

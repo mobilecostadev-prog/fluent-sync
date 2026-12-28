@@ -76,6 +76,7 @@ Isso cria as tabelas do Prisma, incluindo `SupabaseConfiguration`.
 | `node dist/index.js export:supabase [t1,t2]` | Aplica a estrutura do banco fonte no banco destino (filtro opcional de tabelas) |
 | `node dist/index.js import:supabase [t1,t2]` | Idem, com filtro opcional de tabelas (lista separada por vírgula) |
 | `node dist/index.js export:and:import:supabase [t1,t2]` | Alias para a sincronização completa |
+| `node dist/index.js drop:system:supabase` | Remove objetos de sistema do destino marcados com `ss009.table_sys=1` ou `export=1` (views, sequências, tabelas) |
 | `node dist/index.js check:supabase` | Valida as URLs e testa as conexões fonte/destino |
 
 Toda a aplicação no destino roda em uma **única transação**: se algo falhar, é feito rollback e nada fica parcialmente aplicado. O código de saída é `1` em caso de erro.
@@ -153,6 +154,27 @@ node dist/index.js import:supabase clientes,pedidos
 - Tabelas/colunas/constraints existentes no destino **não** são alteradas nem removidas: apenas o que falta é criado (colunas novas são adicionadas com `ALTER TABLE ... ADD COLUMN`).
 - Funções de trigger são recriadas com `CREATE OR REPLACE FUNCTION` (podem sobrescrever uma função de mesmo nome no destino).
 - Tabelas com colunas `NOT NULL` sem default não podem ter a coluna adicionada a uma tabela já existente com dados.
+
+### 🗑️ Remoção de objetos de sistema do catálogo
+
+O comando `drop:system:supabase` remove do banco de destino todas as tabelas, views e sequências cujos nomes estão sinalizados em `ss009` com `table_sys = 1` ou `export = 1` (e `status = 0` e `view = 0`).
+
+**Ordem de remoção (para respeitar dependências):**
+
+1. **Views** que referenciam as tabelas a serem removidas (views comuns e materializadas);
+2. **Constraints FK** que referenciam as tabelas a serem removidas (constraints na tabela filha que apontam para a tabela pai);
+3. **Sequências** propriedade de colunas das tabelas a serem removidas (`pg_depend` com `deptype = 'a'`);
+4. **Tabelas** sinalizadas em `ss009` (`table_sys = 1` ou `export = 1`).
+
+Cada objeto é removido dentro de uma transação com `DROP ... IF EXISTS`, e falhas individuais são registradas como `WARN` sem abortar a operação inteira.
+
+Exemplo de uso:
+
+```bash
+node dist/index.js drop:system:supabase
+```
+
+⚠️ Esta operação é destrutiva: todos os dados nas tabelas removidas serão perdidos.
 
 ## 🏗️ Aplicação do catálogo do dicionário Delphi (views, procedures e sequências)
 

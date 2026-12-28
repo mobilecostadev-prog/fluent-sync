@@ -12,6 +12,7 @@ import {
   directImportFromSourceToDest,
   directSyncFromSourceToDest,
   directExportDataFromSourceToDest,
+  directDropSystemObjects,
   testPostgresConnection,
   maskConnectionString,
 } from './services/initialize-database';
@@ -20,6 +21,7 @@ import type {
   SyncResult,
   TableSyncResult,
   DataExportResult,
+  DropResult,
 } from './services/initialize-database';
 import {
   setupSupabaseConfiguration,
@@ -30,6 +32,8 @@ import {
 } from './services/supabase-config.service';
 import { logger } from './services/logger';
 import { PrismaClient } from '@prisma/client';
+import { Client } from 'pg';
+import { getConnectionConfig } from './services/postgres-sync.service';
 
 let prismaInstance: PrismaClient | null = null;
 
@@ -194,6 +198,29 @@ async function main() {
       break;
     }
 
+    case 'drop:system:supabase': {
+      logger.info('Remoção: removendo objetos de sistema do catálogo (views, sequências, procedimentos)');
+      if (!process.env.SUPABASE_SOURCE_URL || !process.env.SUPABASE_DEST_URL) {
+        logger.error('É necessário configurar as variáveis SUPABASE_SOURCE_URL e SUPABASE_DEST_URL no .env.');
+        process.exitCode = 1;
+        break;
+      }
+      const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+      await Promise.all([source.connect(), dest.connect()]);
+      const dropResult = await directDropSystemObjects(source, dest);
+      if (dropResult.success) {
+        logger.success(`Remoção de objetos de sistema concluída: ${dropResult.message}`);
+        logger.info(`Views removidas: ${dropResult.droppedViews.length}, Tabelas removidas: ${dropResult.droppedTables.length}, Constraints FK removidas: ${dropResult.droppedConstraints.length}`);
+      } else {
+        logger.error(`❌ Falha ao remover objetos de sistema: ${dropResult.error ?? 'sem erro detalhado'}`);
+        process.exitCode = 1;
+      }
+      try { await source.end(); } catch { /* ignore */ }
+      try { await dest.end(); } catch { /* ignore */ }
+      break;
+    }
+
     case 'init': {
       logger.info('Inicialização: preparando banco de dados local (prisma db push)');
       const result = await handler();
@@ -315,6 +342,7 @@ async function main() {
       logger.info('  node dist/index.js export:data [t1,t2]          - Exportar somente os dados das tabelas com ss009.table_sys=1 ou export=1 (filtro opcional; alias: export:data:supabase)');
       logger.info('  node dist/index.js import:supabase [t1,t2]      - Aplicar estrutura do fonte no destino e exportar dados (filtro opcional de tabelas)');
       logger.info('  node dist/index.js sync:supabase [t1,t2]        - Sincronização completa fonte -> destino (estrutura + dados; filtro opcional; dependências incluídas automaticamente)');
+      logger.info('  node dist/index.js drop:system:supabase          - Remove objetos de sistema do destino marcados com ss009.table_sys=1 ou export=1 (views, sequências, tabelas)');
       logger.info('  node dist/index.js export:and:import:supabase   - Alias para sincronização completa');
       logger.info('  node dist/index.js check:supabase               - Validar e testar conexões fonte/destino');
       logger.info('  node dist/index.js init                         - Inicializar banco local (prisma db push)');

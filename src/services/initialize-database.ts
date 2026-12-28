@@ -8,6 +8,7 @@ export {
   directImportFromSourceToDest,
   directSyncFromSourceToDest,
   directExportDataFromSourceToDest,
+  directDropSystemObjects,
   testPostgresConnection,
   maskConnectionString,
 } from './postgres-sync.service';
@@ -18,6 +19,7 @@ export type {
   DataExportResult,
   TableDataResult,
   DataExportOptions,
+  DropResult,
 } from './postgres-sync.service';
 
 const execFileAsync = promisify(execFile);
