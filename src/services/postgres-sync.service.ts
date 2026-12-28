@@ -653,7 +653,8 @@ async function readSourceStructures(
     // Quando lendo do destino e ele está vazio (ex.: após drop:database),
     // não lançamos erro - permitimos estrutura vazia para que o sync possa
     // ser concluído com mensagem informativa em vez de falhar totalmente.
-    const destinationEmpty = !destClient && structureClient !== source;
+    // O destino está "vazio" quando destClient é fornecido e não há tabelas no schema.
+    const destinationEmpty = destClient && tables.length === 0;
     if (tableNames && tableNames.length > 0) {
       const requested = Array.from(new Set(tableNames.map((n) => n.trim()).filter(Boolean)));
       const available = new Set(tables.map((t) => t.name));
@@ -1944,31 +1945,40 @@ function logDataPhaseResult(data: DataExportResult): void {
 async function runDataExportForStructures(
   snapshot: SourceSnapshot
 ): Promise<DataExportResult> {
-  // Se não há estruturas (tabelas) no destino, não há o que exportar dados
-  // Isso ocorre quando o destino está vazio (ex.: após drop:database)
-  if (snapshot.structures.length === 0) {
-    logger.warn('Exportação de dados: pulando fase de dados - banco destino não possui tabelas (estrutura vazia)');
-    return {
-      success: true,
-      message: 'Fase de dados pulada: banco destino vazio (nenhuma tabela para exportar)',
-      copiedTables: 0,
-      rowsCopied: 0,
-      skippedTables: 0,
-      unresolvedTables: 0,
-      flaggedTables: 0,
-      resolvedTables: 0,
-      selectedTables: 0,
-      results: [],
-    };
-  }
+  // Identificar tabelas marcadas com export=1 no banco fonte (ss009)
+  // Independente de o destino estar vazio ou não - dados vêm sempre da fonte
+  const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+  await source.connect();
+  try {
+    const flaggedTablesResult = await readFlaggedTables(source, 'export-only');
+    const flaggedTableNames = flaggedTablesResult.map((t) => t.codtable);
 
-  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.export=1)');
-  // Exportar dados do banco fonte (flaggedFromDest=false)
-  // Isso lê ss009 do fonte para determinar tabelas com export=1
-  return directExportDataFromSourceToDest(
-    snapshot.structures.map((s) => s.table.name),
-    { warnUnselected: false, flaggedFromDest: false }
-  );
+    if (flaggedTableNames.length === 0) {
+      logger.warn('Exportação de dados: nenhuma tabela com ss009.export=1 encontrada no banco fonte');
+      return {
+        success: true,
+        message: 'Fase de dados pulada: nenhuma tabela marcada com export=1 no banco fonte',
+        copiedTables: 0,
+        rowsCopied: 0,
+        skippedTables: 0,
+        unresolvedTables: 0,
+        flaggedTables: 0,
+        resolvedTables: 0,
+        selectedTables: 0,
+        results: [],
+      };
+    }
+
+    logger.info(`Exportação de dados: iniciando fase de dados (${flaggedTableNames.length} tabela(s) com ss009.export=1 do fonte)`);
+    // Exportar dados do banco fonte (flaggedFromDest=false)
+    // Isso lê ss009 do fonte para determinar tabelas com export=1
+    return directExportDataFromSourceToDest(
+      flaggedTableNames,
+      { warnUnselected: false, flaggedFromDest: false }
+    );
+  } finally {
+    try { await source.end(); } catch { /* ignore */ }
+  }
 }
 
 async function applySchema(
