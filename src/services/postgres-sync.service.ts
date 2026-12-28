@@ -597,22 +597,37 @@ async function expandSelectionWithDependencies(
   let frontier = allTables.filter((t) => selected.has(t.name)).map((t) => t.name);
   const autoIncluded: Array<{ table: string; includedFor: string }> = [];
 
+  // Log inicial: número de tabelas no filtro
+  logger.info(`Expansão de dependências: ${frontier.length} tabela(s) no filtro, ${selected.size} tabela(s) explicitamente solicitadas`);
+
   while (frontier.length > 0) {
     const next: string[] = [];
+    logger.info(`Iteração de expansão: processando ${frontier.length} tabela(s) (${selected.size} já selecionadas)`);
+
     for (const tableName of frontier) {
       const deps = await readTableDependencies(client, tableName, available);
+      logger.debug(`  → Dependências de "${tableName}": ${deps.length} dependência(s) encontradas`);
+
       for (const dep of deps) {
         if (selected.has(dep.table)) continue;
         selected.add(dep.table);
         autoIncluded.push({ table: dep.table, includedFor: dep.reason });
         next.push(dep.table);
+        logger.debug(`    - ${dep.table} incluída por: ${dep.reason}`);
       }
     }
+
     frontier = next.sort();
   }
 
+  const tables = allTables.filter((t) => selected.has(t.name));
+
+  logger.info(
+    `Expansão de dependências concluída: ${autoIncluded.length} tabela(s) adicionada(s) automaticamente, totalizando ${tables.length} tabela(s) para processar`
+  );
+
   return {
-    tables: allTables.filter((t) => selected.has(t.name)),
+    tables,
     autoIncluded,
   };
 }
@@ -962,6 +977,17 @@ function buildCreateSequenceSql(sequence: SourceSequence): string {
   return parts.join(' ');
 }
 
+/**
+ * Efetiva os objetos aplicados até aqui (checkpoint): COMMIT + BEGIN abre um novo
+ * ciclo transacional, garantindo que o que já foi aplicado permaneça no banco destino
+ * mesmo que uma fase posterior falhe.
+ */
+async function commitCheckpoint(dest: Client, label: string): Promise<void> {
+  await dest.query('COMMIT');
+  logger.info(`[Checkpoint] COMMIT efetuado após ${label}`);
+  await dest.query('BEGIN');
+}
+
 async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOutcome> {
   const { structures, sequences } = snapshot;
   const results: TableSyncResult[] = [];
@@ -991,6 +1017,9 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       `[Fase Dicionário] ${dictSyncFirst.inserted} inserido(s), ${dictSyncFirst.updated} atualizado(s), ` +
         `${dictSyncFirst.kept} mantido(s), ${dictSyncFirst.missingInDest.length} tabela(s) ausente(s) no destino`
     );
+    
+    // Efetivar dicionário inicial como checkpoint
+    await commitCheckpoint(dest, 'sincronização do dicionário inicial');
 
     // Fase 0: sequências referenciadas por defaults de coluna e funções de trigger
     if (sequences.length > 0) {
@@ -1009,6 +1038,9 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         }
         logger.info(`  → Sequência "${seq.name}" criada`);
       }
+      
+      // Efetivar sequências como checkpoint
+      await commitCheckpoint(dest, 'sequências (Fase 0/4)');
     }
 
     // Fase 1: tabelas, colunas, comentários e constraints (exceto FK)
@@ -1032,6 +1064,9 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         constraintsCount: structure.constraints.length,
       });
     }
+
+    // Efetivar tabelas como checkpoint antes de prosseguir
+    await commitCheckpoint(dest, 'Fase 1/4 tabelas');
 
     // Retomada da sincronização do dicionário para tabelas ss* que não existiam no
     // destino antes da Fase 1 (agora criadas como tabelas vazias).
@@ -1058,6 +1093,9 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         logger.info(`  → Índice "${index.name}" aplicado em "${currentTable}"`);
       }
     }
+
+    // Efetivar índices como checkpoint
+    await commitCheckpoint(dest, 'Índices (Fase 2/4)');
 
     // Fase 3: chaves estrangeiras (depois que todas as tabelas referenciadas e
     // seus índices únicos existem)
@@ -1089,6 +1127,9 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       }
     }
 
+    // Efetivar triggers como checkpoint
+    await commitCheckpoint(dest, 'Triggers (Fase 4/4)');
+
     // -------------------------------------------------------------------------
     // Fase 5: rotinas/procedures do dicionário (ss036)
     // (no Delphi, LoadProcedures vem antes de CreateView e LoadSequences)
@@ -1101,6 +1142,8 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       `[Fase 5/7] Procedures: ${procOutcome.applied} aplicada(s), ${procOutcome.skipped} já existente(s), ` +
         `${procOutcome.failed} falha(s)`
     );
+    // Efetivar procedures como checkpoint
+    await commitCheckpoint(dest, 'Procedures (Fase 5/7)');
 
     // -------------------------------------------------------------------------
     // Fase 6: views do catálogo (ss009: status=0, view=1, viewtype 0/1)
@@ -1111,6 +1154,8 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     logger.info(
       `[Fase 6/7] Views: ${viewsOutcome.created} criada(s), ${viewsOutcome.skipped} ignorada(s)`
     );
+    // Efetivar views como checkpoint
+    await commitCheckpoint(dest, 'Views (Fase 6/7)');
 
     // -------------------------------------------------------------------------
     // Fase 7: sequências do dicionário (ss006)
