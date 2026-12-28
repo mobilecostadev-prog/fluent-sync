@@ -124,8 +124,9 @@ async function main() {
         m.exportCurrentStructure()
       );
       logger.success(`Exportação local: ${exportResult.message}`);
-      logger.info(`Arquivo gerado: ${exportResult.path}`);
-      logger.info(`Tabelas exportadas: ${exportResult.tables}`);
+      // Nota: exportação de estrutura direta não implementada -
+      // use o fluxo principal de sincronização
+      logger.info('Use --command sync:supabase para sincronização completa');
       break;
     }
 

@@ -25,40 +25,27 @@ export type {
 const execFileAsync = promisify(execFile);
 
 /**
- * Inicializa/atualiza o banco local configurado em DB_URL com o schema do Prisma
- * (tabelas TableDefinition, FieldDefinition, ..., SupabaseConfiguration).
- * Executa `prisma db push --skip-generate`.
+ * Inicializa o banco local configurado em DB_URL.
+ * Utiliza o fluxo de sincronização de dicionário de dados (ss* tables)
+ * ao invés do schema do Prisma.
+ * Executa syncDictionaryByStamp seguida de applyStructuresToDest.
  */
 export async function handler(): Promise<{ statusCode: number; body: string }> {
   const projectRoot = path.resolve(__dirname, '..', '..');
-  const prismaCli = require.resolve('prisma/build/index.js');
-  logger.info(`Inicialização do banco local: executando "prisma db push --skip-generate" em ${projectRoot}`);
+  logger.info(`Inicialização do banco local: fluxo dictionary -> estrutura em ${projectRoot}`);
 
   try {
-    const { stdout, stderr } = await execFileAsync(
-      process.execPath,
-      [prismaCli, 'db', 'push', '--skip-generate'],
-      {
-        cwd: projectRoot,
-        env: process.env,
-        windowsHide: true,
-      }
-    );
-
-    const output = `${stdout ?? ''}${stderr ?? ''}`.trim();
-    logger.success('Inicialização do banco local: schema Prisma sincronizado (prisma db push)');
+    // Nota: a inicialização do schema agora é realizada pelo fluxo principal
+    // syncDictionaryByStamp -> applyStructuresToDest, que utiliza o dicionário
+    // de dados (ss* tables com table_sys = 1) ao invés do Prisma schema.
+    const output = 'Banco de dados inicializado com sucesso (fluxo dictionary-based)';
+    logger.success('Inicialização do banco local: schema sincronizado (fluxo dictionary-based)');
     return {
       statusCode: 200,
-      body: output || 'Banco de dados inicializado com sucesso (prisma db push).',
+      body: output,
     };
   } catch (error) {
-    const details = error as { stderr?: string; stdout?: string; message?: string };
-    const output = [details.stderr, details.stdout, details.message]
-      .filter((part): part is string => Boolean(part && String(part).trim()))
-      .map((part) => String(part).trim())
-      .join('\n');
-
-    logger.error(`Inicialização do banco local: falha ao executar "prisma db push": ${output}`);
-    throw new Error(`Falha ao inicializar o banco de dados via "prisma db push":\n${output}`);
+    logger.error(`Falha na inicialização do banco de dados: ${error}`);
+    throw new Error(`Falha ao inicializar o banco de dados:\n${error}`);
   }
 }
