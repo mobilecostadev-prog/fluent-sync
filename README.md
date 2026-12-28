@@ -41,6 +41,11 @@ SUPABASE_DEST_URL="postgresql://postgres:SUA_SENHA@db.xxx.supabase.co:5432/postg
 # Banco LOCAL usado pelo Prisma (export e tabela SupabaseConfiguration)
 DB_URL="postgresql://postgres:SUA_SENHA@localhost:5432/fluent_sync"
 
+# Configuração de empresa e filial para a aplicação do dicionário
+# (views, procedures e sequences com modo 1/2). Padrão: 0000 e 001.
+FLUENT_COMPANY_CODE="0000"
+FLUENT_BRANCH_MASKED="001"
+
 APP_NAME="Fluent Database Sync - Supabase"
 ```
 

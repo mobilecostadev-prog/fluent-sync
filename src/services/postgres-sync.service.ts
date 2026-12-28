@@ -4,6 +4,12 @@ import { pipeline } from 'stream/promises';
 import { config } from 'dotenv';
 import * as path from 'path';
 import { logger } from './logger';
+import {
+  syncDictionaryByStamp,
+  applyCatalogViews,
+  applyCatalogSequences,
+  applyCatalogProcedures,
+} from './catalog-sync.service';
 
 // Carrega o .env da raiz do projeto (funciona tanto em src/services quanto em dist/services)
 config({ path: path.resolve(__dirname, '..', '..', '.env') });
@@ -935,16 +941,30 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
   const results: TableSyncResult[] = [];
   logger.info(`Conectando ao banco destino: ${maskConnectionString(process.env.SUPABASE_DEST_URL)}`);
   const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+  const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
   let currentTable: string | null = null;
   let currentStep: string | null = null;
   let inTransaction = false;
 
   try {
     await dest.connect();
+    await source.connect();
     await dest.query('BEGIN');
     inTransaction = true;
     logger.info('Transação iniciada no banco destino (BEGIN)');
     await dest.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(TARGET_SCHEMA)}`);
+
+    // -------------------------------------------------------------------------
+    // Fase -2: sincronização do dicionário (tabelas ss* com stamp_)
+    // Executada antes de estrutura/views/sequências/procedures. Tabelas que ainda
+    // não existem no destino (1ª execução) são sincronizadas após a Fase 1.
+    // -------------------------------------------------------------------------
+    logger.info('[Fase Dicionário] Sincronizando tabelas ss* com stamp_ na fonte');
+    const dictSyncFirst = await syncDictionaryByStamp(source, dest);
+    logger.info(
+      `[Fase Dicionário] ${dictSyncFirst.inserted} inserido(s), ${dictSyncFirst.updated} atualizado(s), ` +
+        `${dictSyncFirst.kept} mantido(s), ${dictSyncFirst.missingInDest.length} tabela(s) ausente(s) no destino`
+    );
 
     // Fase 0: sequências referenciadas por defaults de coluna e funções de trigger
     if (sequences.length > 0) {
@@ -987,36 +1007,23 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       });
     }
 
-    // Fase 2: chaves estrangeiras (depois que todas as tabelas referenciadas existem)
-    logger.info('[Fase 2/4] Chaves estrangeiras');
-    for (const structure of structures) {
-      currentTable = structure.table.name;
-      const existing = await getExistingConstraintNames(dest, currentTable);
-      for (const con of structure.constraints) {
-        if (con.type !== 'f') continue;
-        if (existing.has(con.name)) continue;
-        if (con.referencedSchema && con.referencedTable) {
-          const refExists = await tableExists(
-            dest,
-            con.referencedSchema,
-            con.referencedTable
-          );
-          if (!refExists) {
-            logger.warn(
-              `FK "${con.name}" de "${currentTable}" ignorada: tabela referenciada "${con.referencedSchema}.${con.referencedTable}" não existe no destino.`
-            );
-            continue;
-          }
-        }
-        currentStep = `FK "${con.name}" da tabela "${currentTable}"`;
-        await addConstraint(dest, currentTable, con);
-        existing.add(con.name);
-        logger.info(`  → FK "${con.name}" adicionada em "${currentTable}"`);
-      }
+    // Retomada da sincronização do dicionário para tabelas ss* que não existiam no
+    // destino antes da Fase 1 (agora criadas como tabelas vazias).
+    if (dictSyncFirst.missingInDest.length > 0) {
+      const retryTables = new Set(dictSyncFirst.missingInDest);
+      logger.info(
+        `[Fase Dicionário] Retomando sincronização de ${retryTables.size} tabela(s) ss* recém-criada(s)`
+      );
+      const dictSyncRetry = await syncDictionaryByStamp(source, dest, retryTables);
+      logger.info(
+        `[Fase Dicionário] Retomada: ${dictSyncRetry.inserted} inserido(s), ${dictSyncRetry.updated} atualizado(s), ` +
+          `${dictSyncRetry.kept} mantido(s)`
+      );
     }
 
-    // Fase 3: índices
-    logger.info('[Fase 3/4] Índices');
+    // Fase 2: índices (necessários antes das FKs, que exigem restrições de
+    // unicidade nas tabelas referenciadas).
+    logger.info('[Fase 2/4] Índices');
     for (const structure of structures) {
       currentTable = structure.table.name;
       for (const index of structure.indexes) {
@@ -1025,6 +1032,10 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         logger.info(`  → Índice "${index.name}" aplicado em "${currentTable}"`);
       }
     }
+
+    // Fase 3: chaves estrangeiras (depois que todas as tabelas referenciadas e
+    // seus índices únicos existem)
+    logger.info('[Fase 3/4] Chaves estrangeiras');
 
     // Fase 4: triggers (e funções de trigger)
     logger.info('[Fase 4/4] Triggers');
@@ -1051,6 +1062,39 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         logger.info(`  → Trigger "${trigger.name}" (e função) aplicado em "${currentTable}"`);
       }
     }
+
+    // -------------------------------------------------------------------------
+    // Fase 5: rotinas/procedures do dicionário (ss036)
+    // (no Delphi, LoadProcedures vem antes de CreateView e LoadSequences)
+    // -------------------------------------------------------------------------
+    currentTable = null;
+    currentStep = 'aplicação de procedures do dicionário';
+    logger.info('[Fase 5/7] Procedures do dicionário (ss036)');
+    const procOutcome = await applyCatalogProcedures(source, dest);
+    logger.info(
+      `[Fase 5/7] Procedures: ${procOutcome.applied} aplicada(s), ${procOutcome.skipped} já existente(s), ` +
+        `${procOutcome.failed} falha(s)`
+    );
+
+    // -------------------------------------------------------------------------
+    // Fase 6: views do catálogo (ss009: status=0, view=1, viewtype 0/1)
+    // -------------------------------------------------------------------------
+    currentStep = 'criação de views do catálogo';
+    logger.info('[Fase 6/7] Views do catálogo (ss009)');
+    const viewsOutcome = await applyCatalogViews(source, dest);
+    logger.info(
+      `[Fase 6/7] Views: ${viewsOutcome.created} criada(s), ${viewsOutcome.skipped} ignorada(s)`
+    );
+
+    // -------------------------------------------------------------------------
+    // Fase 7: sequências do dicionário (ss006)
+    // -------------------------------------------------------------------------
+    currentStep = 'criação de sequências do dicionário';
+    logger.info('[Fase 7/7] Sequências do dicionário (ss006)');
+    const seqOutcome = await applyCatalogSequences(source, dest);
+    logger.info(
+      `[Fase 7/7] Sequências do dicionário: ${seqOutcome.created} criada(s), ${seqOutcome.skipped} ignorada(s)`
+    );
 
     currentTable = null;
     currentStep = null;
@@ -1100,11 +1144,16 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     } catch {
       /* ignore */
     }
+    try {
+      await source.end();
+    } catch {
+      /* ignore */
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Exportação de dados (tabelas com ss009.export = 1)
+// Exportação de dados (tabelas com ss009.table_sys = 1 ou ss009.export = 1)
 // ---------------------------------------------------------------------------
 
 interface FlaggedTableRow {
@@ -1131,7 +1180,7 @@ async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
   const reg = await source.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
   if (reg.rows[0]?.reg == null) {
     throw new Error(
-      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas com export=1.`
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas marcadas para exportação (table_sys=1 ou export=1).`
     );
   }
   const { rows } = await source.query(
@@ -1139,14 +1188,16 @@ async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
             descricao AS "descricao",
             COALESCE("view", 0)::int AS "view"
        FROM ${qualified('ss009')}
-      WHERE export = 1
+      WHERE (table_sys = 1 OR export = 1)
+        AND status = 0
+        AND COALESCE("view", 0) = 0
       ORDER BY codtable`
   );
   return rows as FlaggedTableRow[];
 }
 
 /**
- * Mapeia cada registro de ss009 (export=1) para a tabela física do schema public.
+ * Mapeia cada registro de ss009 (table_sys=1 ou export=1) para a tabela física do schema public.
  * Regra: nome exato em minúsculas ou prefixo seguido apenas de zeros e, opcionalmente, "1"
  * (ex.: A001 -> a0010000001, B00 -> b000000000).
  */
@@ -1174,7 +1225,7 @@ async function resolveFlaggedTables(
         table = candidates[0];
       } else if (candidates.length > 1) {
         logger.warn(
-          `  Tabela "${codtable}" (ss009.export=1) ignorada: mais de uma tabela física correspondente (${candidates.join(', ')})`
+          `  Tabela "${codtable}" (table_sys=1 ou export=1) ignorada: mais de uma tabela física correspondente (${candidates.join(', ')})`
         );
         unresolved.push(row);
         continue;
@@ -1184,7 +1235,7 @@ async function resolveFlaggedTables(
     if (!table) {
       const viewNote = row.view ? ' (registro é uma view)' : '';
       logger.warn(
-        `  Tabela "${codtable || '(vazio)'}" (ss009.export=1) ignorada: nenhuma tabela física correspondente no schema "${TARGET_SCHEMA}"${viewNote}`
+        `  Tabela "${codtable || '(vazio)'}" (table_sys=1 ou export=1) ignorada: nenhuma tabela física correspondente no schema "${TARGET_SCHEMA}"${viewNote}`
       );
       unresolved.push(row);
       continue;
@@ -1397,7 +1448,7 @@ async function adjustSequencesForTable(dest: Client, tableName: string): Promise
 }
 
 /**
- * Exporta os dados das tabelas marcadas com export=1 em public.ss009 do banco fonte
+ * Exporta os dados das tabelas marcadas com table_sys=1 ou export=1 em public.ss009 do banco fonte
  * para o banco destino. As tabelas selecionadas têm os dados existentes substituídos
  * dentro de uma única transação no destino.
  */
@@ -1425,7 +1476,7 @@ export async function directExportDataFromSourceToDest(
     await source.connect();
     await source.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
 
-    logger.info('Exportação de dados: consultando registros com export=1 em "public.ss009"');
+    logger.info('Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009"');
     const flagged = await readFlaggedTables(source);
     flaggedTables = flagged.length;
     const allTables = await readSourceTables(source);
@@ -1434,7 +1485,7 @@ export async function directExportDataFromSourceToDest(
     resolvedTables = resolved.length;
     unresolvedTables = unresolved.length;
     logger.info(
-      `Tabelas com ss009.export=1: ${flagged.length} registro(s); ${resolved.length} tabela(s) física(s) resolvida(s); ${unresolved.length} ignorada(s) sem tabela física`
+      `Tabelas com ss009.table_sys=1 ou export=1: ${flagged.length} registro(s); ${resolved.length} tabela(s) física(s) resolvida(s); ${unresolved.length} ignorada(s) sem tabela física`
     );
 
     let selected = resolved;
@@ -1447,13 +1498,13 @@ export async function directExportDataFromSourceToDest(
         for (const name of wanted) {
           if (!resolvedSet.has(name)) {
             logger.warn(
-              `  Tabela "${name}" solicitada no filtro não será exportada: não está marcada com ss009.export=1 ou não foi resolvida`
+              `  Tabela "${name}" solicitada no filtro não será exportada: não está marcada com table_sys=1 ou export=1 em ss009 ou não foi resolvida`
             );
           }
         }
       }
       logger.info(
-        `Filtro de dados: ${selected.length} de ${resolved.length} tabela(s) marcada(s) com export=1 selecionada(s)`
+        `Filtro de dados: ${selected.length} de ${resolved.length} tabela(s) marcada(s) com table_sys=1 ou export=1 selecionada(s)`
       );
     }
     selectedTables = selected.length;
@@ -1461,7 +1512,7 @@ export async function directExportDataFromSourceToDest(
     if (selected.length === 0) {
       await source.query('ROLLBACK');
       const message =
-        'Nenhuma tabela marcada com ss009.export=1 foi selecionada para exportação de dados';
+        'Nenhuma tabela marcada com table_sys=1 ou export=1 em ss009 foi selecionada para exportação de dados';
       logger.warn(message);
       return {
         success: true,
@@ -1732,7 +1783,7 @@ export async function directExportDataFromSourceToDest(
 
 function logDataPhaseResult(data: DataExportResult): void {
   logger.info(
-    `Dados (ss009.export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
+    `Dados (ss009.table_sys=1 ou export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
       `${data.skippedTables} ignorada(s), ${data.unresolvedTables} sem tabela física`
   );
 }
@@ -1740,7 +1791,7 @@ function logDataPhaseResult(data: DataExportResult): void {
 async function runDataExportForStructures(
   snapshot: SourceSnapshot
 ): Promise<DataExportResult> {
-  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.export=1)');
+  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.table_sys=1 ou export=1)');
   return directExportDataFromSourceToDest(
     snapshot.structures.map((s) => s.table.name),
     { warnUnselected: false }
@@ -1843,7 +1894,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
       `Fase 2/3 concluida: ${structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) aplicada(s) no banco destino`
     );
 
-    logger.info('Fase 3/3: Exportando dados das tabelas marcadas com ss009.export=1');
+    logger.info('Fase 3/3: Exportando dados das tabelas com ss009.table_sys=1 ou export=1');
     const data = await runDataExportForStructures(snapshot);
     logDataPhaseResult(data);
     if (!data.success) {

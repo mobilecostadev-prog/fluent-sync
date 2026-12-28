@@ -65,7 +65,7 @@ function printTableResults(results: TableSyncResult[]): void {
 function printDataSummary(data?: DataExportResult): void {
   if (!data) return;
   logger.info(
-    `Dados (ss009.export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
+    `Dados (ss009.table_sys=1 ou export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
       `${data.skippedTables} ignorada(s), ${data.unresolvedTables} sem tabela física ` +
       `(marcadas: ${data.flaggedTables}, resolvidas: ${data.resolvedTables}, selecionadas: ${data.selectedTables})`
   );
@@ -130,7 +130,7 @@ async function main() {
     case 'export:data':
     case 'export:data:supabase': {
       const tableNames = parseTableNames(args[1]);
-      logger.info('Exportação de dados: exportando dados das tabelas marcadas com export=1 em ss009');
+      logger.info('Exportação de dados: exportando dados das tabelas com (table_sys=1 ou export=1) em ss009');
       if (tableNames) logger.info(`Filtro de tabelas: ${tableNames.join(', ')}`);
       const data = await directExportDataFromSourceToDest(tableNames, { warnUnselected: true });
       printDataSummary(data);
@@ -311,8 +311,8 @@ async function main() {
     default: {
       logger.info('Comandos disponíveis:');
       logger.info('  node dist/index.js export                       - Exportar metadados locais (Prisma) para export/structure.json');
-      logger.info('  node dist/index.js export:supabase [t1,t2]      - Aplicar estrutura do banco fonte no destino e exportar dados das tabelas com ss009.export=1 (filtro opcional)');
-      logger.info('  node dist/index.js export:data [t1,t2]          - Exportar somente os dados das tabelas com ss009.export=1 (filtro opcional; alias: export:data:supabase)');
+      logger.info('  node dist/index.js export:supabase [t1,t2]      - Aplicar estrutura do banco fonte no destino e exportar dados das tabelas com ss009.table_sys=1 ou export=1 (filtro opcional)');
+      logger.info('  node dist/index.js export:data [t1,t2]          - Exportar somente os dados das tabelas com ss009.table_sys=1 ou export=1 (filtro opcional; alias: export:data:supabase)');
       logger.info('  node dist/index.js import:supabase [t1,t2]      - Aplicar estrutura do fonte no destino e exportar dados (filtro opcional de tabelas)');
       logger.info('  node dist/index.js sync:supabase [t1,t2]        - Sincronização completa fonte -> destino (estrutura + dados; filtro opcional; dependências incluídas automaticamente)');
       logger.info('  node dist/index.js export:and:import:supabase   - Alias para sincronização completa');
