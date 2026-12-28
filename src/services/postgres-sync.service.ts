@@ -2070,9 +2070,70 @@ export async function directDropSystemObjects(
   }
 
   // ------------------------------------------------------------------
-  // 3. Para cada tabela: remover dependências primeiro, depois a tabela
   // ------------------------------------------------------------------
+  // 3. Coletar FKs entre as tabelas a serem removidas para ordenação topológica
+  // ------------------------------------------------------------------
+  const tableOids = new Map<string, number>();
   for (const tableName of tablesToDrop) {
+    const oidResult = await dest.query(
+      `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
+      [tableName, TARGET_SCHEMA]
+    );
+    const oid = oidResult.rows?.[0]?.oid;
+    if (oid) tableOids.set(tableName, oid);
+  }
+
+  // child -> parent (filha depende do pai; filha deve ser removida antes)
+  const fkEdges = new Map<string, Set<string>>();
+  for (const [childName, childOid] of tableOids) {
+    fkEdges.set(childName, new Set());
+  }
+  for (const [parentName, parentOid] of tableOids) {
+    const fkResult = await dest.query(
+      `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
+      [parentOid]
+    );
+    for (const fk of fkResult.rows as Array<Record<string, unknown>>) {
+      const childOid = Number(fk['conrelid']);
+      const childName = [...tableOids.entries()].find(([, o]) => o === childOid)?.[0];
+      if (childName) {
+        fkEdges.get(childName)!.add(parentName);
+      }
+    }
+  }
+
+  // Ordenação topológica (Kahn): filhas antes dos pais
+  const orderedTables: string[] = [];
+  const remaining = new Set(tablesToDrop);
+  const inDegree = new Map<string, number>();
+  for (const t of tablesToDrop) {
+    inDegree.set(t, (fkEdges.get(t)?.size ?? 0));
+  }
+  let queue = tablesToDrop.filter((t) => (inDegree.get(t) ?? 0) === 0).sort();
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    orderedTables.push(current);
+    remaining.delete(current);
+    for (const [child, parents] of fkEdges) {
+      if (parents.has(current)) {
+        parents.delete(current);
+        const deg = (inDegree.get(child) ?? 0) - 1;
+        inDegree.set(child, deg);
+        if (deg === 0) queue.push(child);
+      }
+    }
+    queue.sort();
+  }
+  // Tabelas com dependências cíclicas ou fora do conjunto: adicionar ao final
+  orderedTables.push(...Array.from(remaining).sort());
+
+  logger.info(`Drop sistema: ${orderedTables.length} tabela(s) em ordem de remoção.`);
+
+  // ------------------------------------------------------------------
+  // 4. Para cada tabela: remover dependências primeiro, depois a tabela
+  // ------------------------------------------------------------------
+  const failedTables: string[] = [];
+  for (const tableName of orderedTables) {
     const tableOidResult = await dest.query(
       `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
       [tableName, TARGET_SCHEMA]
@@ -2083,7 +2144,7 @@ export async function directDropSystemObjects(
       continue;
     }
 
-    // 3a. FK constraints que referenciam esta tabela (confrelid = tableOid)
+    // 4a. FK constraints que referenciam esta tabela (confrelid = tableOid)
     const fkResult = await dest.query(
       `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
       [tableOid]
@@ -2098,15 +2159,19 @@ export async function directDropSystemObjects(
         [childOid]
       );
       const childTableRow = childResult.rows?.[0] as Record<string, unknown> | undefined;
-      const childTable = childTableRow
-        ? String(
-            childTableRow.nspname ||
-              childTableRow.relname ||
-              childTableRow['?column?'] ||
-              ''
-          )
-        : '';
-      if (!childTable) continue;
+      const childTableFull =
+        childTableRow
+          ? String(
+              childTableRow.nspname ||
+                childTableRow.relname ||
+                childTableRow['?column?'] ||
+                ''
+            )
+          : '';
+      if (!childTableFull) continue;
+      // childTableFull já vem no formato "public.tablename"; usar apenas o nome da tabela
+      // para evitar "public.public.tablename" ao chamar qualified().
+      const childTable = childTableFull.split('.').pop() ?? childTableFull;
       try {
         await dest.query(`ALTER TABLE ${qualified(childTable)} DROP CONSTRAINT ${conName}`);
         result.droppedConstraints.push(`${childTable}.${conName}`);
@@ -2116,7 +2181,7 @@ export async function directDropSystemObjects(
       }
     }
 
-    // 3b. Sequências propriedade de colunas desta table (pg_depend deptype='a', refobjid=this)
+    // 4b. Sequências propriedade de colunas desta table (pg_depend deptype='a', refobjid=this)
     const seqResult = await dest.query(
       `SELECT s.relname AS seqname
          FROM pg_depend d
@@ -2137,18 +2202,109 @@ export async function directDropSystemObjects(
       }
     }
 
-    // 3c. Remover a tabela em si
+    // 4c. Remover a tabela em si
     try {
       await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
       result.droppedTables.push(tableName);
       logger.info(`  Tabela removida "${tableName}".`);
     } catch (error) {
       logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(error)}`);
+      failedTables.push(tableName);
     }
   }
 
   // ------------------------------------------------------------------
-  // 4. Retornar resumo
+  // 5. Retry para tabelas que falharam por dependências (segunda passagem)
+  // ------------------------------------------------------------------
+  if (failedTables.length > 0) {
+    logger.info(`Drop sistema: ${failedTables.length} tabela(s) pendentes de retry por dependências.`);
+    const retryFailed: string[] = [];
+    for (const tableName of failedTables) {
+      const tableOidResult = await dest.query(
+        `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
+        [tableName, TARGET_SCHEMA]
+      );
+      const tableOid = tableOidResult.rows?.[0]?.oid;
+      if (!tableOid) continue; // já foi removida entrementes
+
+      // Tentar remover views dependentes restantes
+      const depViews = await dest.query(
+        `SELECT c.relname, c.relkind
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1
+            AND c.relkind IN ('v', 'm')
+            AND pg_get_viewdef(c.oid) LIKE $2`,
+        [TARGET_SCHEMA, `%${tableName}%`]
+      );
+      for (const v of depViews.rows as Array<Record<string, unknown>>) {
+        const viewName = String(v['relname']);
+        const relkind = String(v['relkind']);
+        try {
+          if (relkind === 'm') {
+            await dest.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
+          } else {
+            await dest.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
+          }
+          result.droppedViews.push(viewName);
+          logger.info(`  View removida (retry) "${viewName}".`);
+        } catch (error) {
+          logger.warn(`  Falha ao remover view (retry) "${viewName}": ${toMessage(error)}`);
+        }
+      }
+
+      // Tentar remover FKs restantes que referenciam esta tabela
+      const fkResult2 = await dest.query(
+        `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
+        [tableOid]
+      );
+      for (const fk of fkResult2.rows as Array<Record<string, unknown>>) {
+        const conName = String(fk['conname']);
+        const childOid = Number(fk['conrelid']);
+        const childResult = await dest.query(
+          `SELECT nspname || '.' || relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE c.oid = $1`,
+          [childOid]
+        );
+        const childTableRow = childResult.rows?.[0] as Record<string, unknown> | undefined;
+        const childTableFull =
+          childTableRow
+            ? String(
+                childTableRow.nspname ||
+                  childTableRow.relname ||
+                  childTableRow['?column?'] ||
+                  ''
+              )
+            : '';
+        if (!childTableFull) continue;
+        const childTable = childTableFull.split('.').pop() ?? childTableFull;
+        try {
+          await dest.query(`ALTER TABLE ${qualified(childTable)} DROP CONSTRAINT ${conName}`);
+          result.droppedConstraints.push(`${childTable}.${conName}`);
+          logger.info(`  Constraint FK removida (retry) "${conName}" em "${childTable}".`);
+        } catch (error) {
+          logger.warn(`  Falha ao remover constraint FK (retry) "${conName}": ${toMessage(error)}`);
+        }
+      }
+
+      // Tentar remover a tabela novamente
+      try {
+        await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
+        result.droppedTables.push(tableName);
+        logger.info(`  Tabela removida (retry) "${tableName}".`);
+      } catch (error) {
+        logger.warn(`  Falha definitiva ao remover tabela "${tableName}": ${toMessage(error)}`);
+        retryFailed.push(tableName);
+      }
+    }
+    if (retryFailed.length > 0) {
+      logger.warn(`Drop sistema: ${retryFailed.length} tabela(s) não puderam ser removidas (dependências externas).`);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 6. Retornar resumo
   // ------------------------------------------------------------------
   return {
     success: true,
