@@ -99,11 +99,23 @@ async function resetLocalDatabase(): Promise<void> {
 const startedAt = Date.now();
 
 async function main() {
-  const args = process.argv.slice(2);
+  let args = process.argv.slice(2);
   const command = args[0];
+  
+  // Tratar flag --data antes de processar nomes de tabela
+  let dataFlag = true; // default: inclui dados
+  // Remover a flag --data=yes ou --data=no dos args, se presente
+  // Isso evita que a flag seja confundida com nome de tabela
+  const dataArg = args.find((arg) => arg === '--data=yes' || arg === '--data=no');
+  if (dataArg) {
+    dataFlag = dataArg === '--data=yes';
+    // Filtrar a flag de dados, mantendo o comando e demais args
+    args = [command, ...args.slice(1).filter((arg) => arg !== dataArg)];
+  }
 
   logger.info('=== Fluent Database Sync - Supabase Integration ===');
   logger.info(`Comando: ${command ?? '(nenhum)'} | Arquivo de log: ${logger.logFilePath()}`);
+  logger.info(`Modo dados: ${dataFlag ? 'com dados' : 'apenas estrutura'}`);
 
   switch (command) {
     case 'export': {
@@ -127,7 +139,20 @@ async function main() {
         logger.info(`Tabelas processadas: ${result.tablesProcessed ?? 0}`);
       }
       printTableResults(result.results);
-      printDataSummary(result.data);
+      // Se --data=yes, também exportar dados das tabelas com ss009.export=1
+      if (dataFlag) {
+        const data = await directExportDataFromSourceToDest(tableNames);
+        printDataSummary(data);
+        if (data.success) {
+          logger.success(`Exportação de dados: ${data.message}`);
+        } else {
+          logger.error(`❌ ${data.message}`);
+          if (data.error) logger.error(`📝 ${data.error}`);
+          process.exitCode = 1;
+        }
+      } else {
+        logger.info('Modo: apenas estrutura (dados não exportados use --data=yes)');
+      }
       break;
     }
 
@@ -217,6 +242,28 @@ async function main() {
         process.exitCode = 1;
       }
       try { await source.end(); } catch { /* ignore */ }
+      try { await dest.end(); } catch { /* ignore */ }
+      break;
+    }
+
+    case 'drop:database': {
+      logger.info('Remoção de banco: removendo todos os objetos do banco destino (tables, triggers, procedures, views) com CASCADE');
+      if (!process.env.SUPABASE_DEST_URL) {
+        logger.error('É necessário configurar a variável SUPABASE_DEST_URL no .env.');
+        process.exitCode = 1;
+        break;
+      }
+      const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      await dest.connect();
+      try {
+        // Executa DROP SCHEMA public CASCADE para remover todos os objetos
+        await dest.query('DROP SCHEMA public CASCADE');
+        await dest.query('CREATE SCHEMA public');
+        logger.success('Remoção de banco concluída: todos os objetos foram removidos e o schema foi recriado');
+      } catch (error) {
+        logger.error(`❌ Falha ao remover objetos do banco: ${(error as Error).message}`);
+        process.exitCode = 1;
+      }
       try { await dest.end(); } catch { /* ignore */ }
       break;
     }
@@ -338,11 +385,12 @@ async function main() {
     default: {
       logger.info('Comandos disponíveis:');
       logger.info('  node dist/index.js export                       - Exportar metadados locais (Prisma) para export/structure.json');
-      logger.info('  node dist/index.js export:supabase [t1,t2]      - Aplicar estrutura do banco fonte no destino e exportar dados das tabelas com ss009.table_sys=1 ou export=1 (filtro opcional)');
+      logger.info('  node dist/index.js export:supabase [t1,t2]      - Aplicar estrutura do banco fonte no destino e exportar dados das tabelas com ss009.table_sys=1 ou export=1 (padrão: com dados; --data=no para somente estrutura)');
       logger.info('  node dist/index.js export:data [t1,t2]          - Exportar somente os dados das tabelas com ss009.table_sys=1 ou export=1 (filtro opcional; alias: export:data:supabase)');
       logger.info('  node dist/index.js import:supabase [t1,t2]      - Aplicar estrutura do fonte no destino e exportar dados (filtro opcional de tabelas)');
       logger.info('  node dist/index.js sync:supabase [t1,t2]        - Sincronização completa fonte -> destino (estrutura + dados; filtro opcional; dependências incluídas automaticamente)');
       logger.info('  node dist/index.js drop:system:supabase          - Remove objetos de sistema do destino marcados com ss009.table_sys=1 ou export=1 (views, sequências, tabelas)');
+      logger.info('  node dist/index.js drop:database                 - Remove todos os objetos do banco destino (tables, triggers, procedures, views) com CASCADE');
       logger.info('  node dist/index.js export:and:import:supabase   - Alias para sincronização completa');
       logger.info('  node dist/index.js check:supabase               - Validar e testar conexões fonte/destino');
       logger.info('  node dist/index.js init                         - Inicializar banco local (prisma db push)');

@@ -72,11 +72,12 @@ Isso cria as tabelas do Prisma, incluindo `SupabaseConfiguration`.
 
 | Comando | Descrição |
 |---------|-----------|
-| `node dist/index.js sync:supabase [t1,t2]` | Sincronização completa: lê a estrutura do fonte e aplica no destino (filtro opcional de tabelas) |
-| `node dist/index.js export:supabase [t1,t2]` | Aplica a estrutura do banco fonte no banco destino (filtro opcional de tabelas) |
-| `node dist/index.js import:supabase [t1,t2]` | Idem, com filtro opcional de tabelas (lista separada por vírgula) |
-| `node dist/index.js export:and:import:supabase [t1,t2]` | Alias para a sincronização completa |
-| `node dist/index.js drop:system:supabase` | Remove objetos de sistema do destino marcados com `ss009.table_sys=1` ou `export=1` (views, sequências, tabelas) |
+| `node dist/index.js sync:supabase [t1,t2]` | Sincronização completa: lê a estrutura do fonte e aplica no destino (filtro opcional de tabelas). Exportação de dados depende da flag `--data`. |
+| `node dist/index.js export:supabase [t1,t2]` | Aplica a estrutura do banco fonte no banco destino (filtro opcional de tabelas). Padrão: inclui exportação de dados (--data=yes). Use `--data=no` para somente estrutura. |
+| `node dist/index.js import:supabase [t1,t2]` | Idem, com filtro opcional de tabelas (lista separada por vírgula). Exportação de dados segue a flag `--data` do comando sincronização. |
+| `node dist/index.js export:and:import:supabase [t1,t2]` | Alias para a sincronização completa. Exportação de dados segue a flag `--data`. |
+| `node dist/index.js drop:system:supabase` | Remove objetos de sistema do destino marcados com `ss009.table_sys=1` ou `export=1` (views, sequências, tabelas). |
+| `node dist/index.js drop:database` | Remove **todos** os objetos do banco destino (tables, triggers, procedures, views) usando `DROP SCHEMA public CASCADE`. Recria o schema após a remoção. |
 | `node dist/index.js check:supabase` | Valida as URLs e testa as conexões fonte/destino |
 
 Toda a aplicação no destino roda em uma **única transação**: se algo falhar, é feito rollback e nada fica parcialmente aplicado. O código de saída é `1` em caso de erro.
@@ -200,7 +201,7 @@ FLUENT DATABASE SYNC - FLUXO DE EXECUCAO
 - Dependencias (FKs, sequencias, triggers) sao lidas do banco destino, pois refletem o estado real das tabelas ja sincronizadas.
 - Exportacao de dados le ss009 do destino (dicionarios ja sincronizados) para saber quais tabelas fisicas copiar.
 
-## 🗄️ O que é sincronizado
+### 🗄️ O que é sincronizado
 
 - **Tabelas** do schema `public` (tabelas comuns; partições e a tabela `_prisma_migrations` são ignoradas)
 - **Colunas**: tipo, `NOT NULL`, `DEFAULT`, identity/serial (convertidos em `GENERATED ... AS IDENTITY`), colunas geradas (`STORED`) e comentários
@@ -209,6 +210,44 @@ FLUENT DATABASE SYNC - FLUXO DE EXECUCAO
 - **Triggers** não internos e suas **funções de trigger** (`CREATE OR REPLACE FUNCTION`)
 - **Sequências** referenciadas por defaults de coluna (`nextval(...)`) e funções de trigger (`nextval/currval/setval`), criadas na Fase 0 (sequências de colunas `serial` viram `IDENTITY` e são criadas pela própria coluna)
 - **Funções de trigger em linguagem C** (ex.: `lo_manage`, de `$libdir/lo`): não são recriadas via `CREATE FUNCTION` (exigiria superusuário); o sync instala a extensão correspondente no destino com `CREATE EXTENSION IF NOT EXISTS <extensão> WITH SCHEMA <schema>` (ex.: `lo`). Se a extensão não estiver disponível/instalável no destino, o trigger é ignorado com aviso (`WARN`) no log
+
+### 💾 Exportação de dados com flag `--data`
+
+Os comandos `export:supabase`, `import:supabase` e `sync:supabase` agora suportam a flag `--data`:
+
+- **Sem flag ou `--data=yes`** (padrão): inclui exportação de dados das tabelas marcadas com `export=1` em `ss009` no banco destino.
+- **`--data=no`**: apenas sincroniza a estrutura (tabelas, colunas, constraints, índices, triggers, procedures, views, sequências), sem copiar dados.
+
+Isso permite executar sincronizações de estrutura somente quando não é desejado copiar os dados, economizando tempo e largura de banda.
+
+**Exemplos:**
+
+```bash
+# Padrão: estrutura + dados
+node dist/index.js sync:supabase
+
+# Somente estrutura (sem dados)
+node dist/index.js sync:supabase --data=no
+
+# Estrutura + dados
+node dist/index.js export:supabase --data=yes
+
+# Somente estrutura via export:supabase
+node dist/index.js export:supabase --data=no
+```
+
+### 🗑️ Remoção de objetos de sistema do catálogo
+
+O comando `drop:system:supabase` remove do banco de destino todas as tabelas, views e sequências cujos nomes estão sinalizados em `ss009` com `table_sys = 1` ou `export = 1` (e `status = 0` e `view = 0`).
+
+### 💣 Remoção completa do banco (`drop:database`)
+
+O novo comando `drop:database` remove **todos** os objetos do banco de destino:
+
+- Executa `DROP SCHEMA public CASCADE` para remover todas as tabelas, views, procedures, functions, sequences e triggers
+- Recria o schema `public` após a remoção
+- **Uso**: `node dist/index.js drop:database`
+- ⚠️ **Atenção**: Esta operação é destrutiva — todos os dados nas tabelas serão perdidos.
 
 ### Limitações conhecidas
 
@@ -235,6 +274,31 @@ Para exportação direta (comando `export:data`), a leitura de `ss009` continua 
 ### 🗑️ Remoção de objetos de sistema do catálogo
 
 O comando `drop:system:supabase` remove do banco de destino todas as tabelas, views e sequências cujos nomes estão sinalizados em `ss009` com `table_sys = 1` ou `export = 1` (e `status = 0` e `view = 0`).
+
+### 💾 Exportação de dados com flag `--data`
+
+Os comandos `export:supabase`, `import:supabase` e `sync:supabase` agora suportam a flag `--data`:
+
+- **Sem flag ou `--data=yes`** (padrão): inclui exportação de dados das tabelas marcadas com `export=1` em `ss009` no banco destino.
+- **`--data=no`**: apenas sincroniza a estrutura (tabelas, colunas, constraints, índices, triggers, procedures, views, sequências), sem copiar dados.
+
+Isso permite executar sincronizações de estrutura somente quando não é desejado copiar os dados, economizando tempo e largura de banda.
+
+**Exemplos:**
+
+```bash
+# Padrão: estrutura + dados
+node dist/index.js sync:supabase
+
+# Somente estrutura (sem dados)
+node dist/index.js sync:supabase --data=no
+
+# Estrutura + dados
+node dist/index.js export:supabase --data=yes
+
+# Somente estrutura via export:supabase
+node dist/index.js export:supabase --data=no
+```
 
 **Ordem de remoção (para respeitar dependências):**
 
