@@ -136,6 +136,70 @@ node dist/index.js sync:supabase
 node dist/index.js import:supabase clientes,pedidos
 ```
 
+## 📊 Fluxo de Execução do Sync (Visual)
+
+O comando `sync:supabase` executa todo o processo dentro de uma unica transacao no banco destino, nas seguintes fases:
+
+```
+FLUENT DATABASE SYNC - FLUXO DE EXECUCAO
+
+  1. LEITURA ss009 (Fonte)
+         |
+         v
+  2. LEITURA ESTRUTURA   3. DEPENDENCIAS (Destino)
+  (apenas tabelas ss009) | FKs, sequencias, triggers
+                         | (apenas no destino)
+         |                      |
+         v                      v
+  4. APLICA ESTRUTURA          |
+  Fase 0: Sequencias           |
+  Fase 1: Tabelas              |
+  Fase 2: Indices              |
+  Fase 3: FKs                  |
+  Fase 4: Triggers             |
+         |                      |
+         v                      v
+  5. DICIONARIO ss*            |
+  (sync por stamp_)            |
+         |                      |
+         v                      v
+  6. CATALOGO (Fases 5-7)      |
+  5: Procedures                |
+  6: Views                     |
+  7: Sequences                 |
+         |                      |
+         v                      v
+  7. EXPORTACAO DE DADOS       |
+  (tabelas ss009.table_sys=1   |
+   ou export=1 do DESTINO)     |
+         |                      |
+         v                      v
+  8. COMMIT (Destino)          |
+```
+
+### Detalhes das Fases
+
+| Fase | Nome | O que faz | Banco lido | Banco escrito |
+|------|------|-----------|------------|---------------|
+| 0 | Identificacao ss009 | Le ss009 do fonte para descobrir tabelas com table_sys=1 ou export=1 | Fonte | - |
+| 1 | Leitura estrutura | Le colunas, constraints, indices e triggers das tabelas selecionadas | Fonte | - |
+| 1 | Dependencias | Resolve FKs, sequencias e triggers no destino (estado real) | Destino | - |
+| 2 | Aplica estrutura | Cria tabelas, colunas, comentarios, constraints (exceto FK), indices | - | Destino |
+| 3 | Dicionario ss* | Sincroniza tabelas ss* com stamp_ (upsert por PK) | Fonte -> Destino | Destino |
+| 4 | Procedures (5/7) | CREATE OR REPLACE FUNCTION de ss036 com SAVEPOINT por objeto | Fonte | Destino |
+| 5 | Views (6/7) | CREATE VIEW traduzido (s_parser) de ss009, multipassadas | Fonte | Destino |
+| 6 | Sequencias (7/7) | CREATE SEQUENCE de ss006 com nome fisico por modo | Fonte | Destino |
+| 7 | Exportacao dados | Copia dados das tabelas sinalizadas em ss009 (via COPY) | Fonte -> Destino | Destino |
+| 8 | COMMIT | Confirma toda a transacao no destino | - | Destino |
+
+### Regras importantes
+
+- Tudo roda em uma unica transacao no destino: se qualquer objeto falhar, e feito ROLLBACK e nada fica parcialmente aplicado.
+- Cada objeto do catalogo (procedure, view, sequencia) e aplicado dentro de um SAVEPOINT proprio, isolando falhas individuais.
+- A lista completa de tabelas do banco e lida apenas para comparacao/resolucao de nomes fisicos, nunca para determinar o que sera processado.
+- Dependencias (FKs, sequencias, triggers) sao lidas do banco destino, pois refletem o estado real das tabelas ja sincronizadas.
+- Exportacao de dados le ss009 do destino (dicionarios ja sincronizados) para saber quais tabelas fisicas copiar.
+
 ## 🗄️ O que é sincronizado
 
 - **Tabelas** do schema `public` (tabelas comuns; partições e a tabela `_prisma_migrations` são ignoradas)

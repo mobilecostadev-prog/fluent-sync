@@ -617,7 +617,10 @@ async function expandSelectionWithDependencies(
   };
 }
 
-async function readSourceStructures(tableNames?: string[]): Promise<SourceSnapshot> {
+async function readSourceStructures(
+  tableNames?: string[],
+  destClient?: Client
+): Promise<SourceSnapshot> {
   logger.info(`Conectando ao banco fonte: ${maskConnectionString(process.env.SUPABASE_SOURCE_URL)}`);
   const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
   await source.connect();
@@ -643,7 +646,10 @@ async function readSourceStructures(tableNames?: string[]): Promise<SourceSnapsh
       logger.info(
         'Resolvendo dependências das tabelas selecionadas (FKs, funções de trigger e sequências)'
       );
-      const expanded = await expandSelectionWithDependencies(source, tables, requested);
+      // As dependências (FKs, sequências, triggers) são lidas do banco destino, já que
+      // a tabela física já existe lá e seus relacionamentos refletem o estado real.
+      const depClient = destClient ?? source;
+      const expanded = await expandSelectionWithDependencies(depClient, tables, requested);
       selected = expanded.tables;
       if (expanded.autoIncluded.length > 0) {
         logger.info(
@@ -1867,10 +1873,41 @@ async function applySchema(
   tableNames: string[] | undefined,
   successMessage: string
 ): Promise<SyncResult> {
+  let destForDeps: Client | null = null;
   try {
-    const snapshot = await readSourceStructures(tableNames);
+    // Quando não há filtro explícito, identificar tabelas marcadas em ss009
+    // para ler apenas essas tabelas do fonte. A lista completa de tabelas
+    // do banco é lida apenas para comparação/resolução de nomes físicos.
+    let tablesToProcess = tableNames;
+    if (!tableNames || tableNames.length === 0) {
+      logger.info('Lendo ss009 do banco fonte para identificar tabelas marcadas para exportacao');
+      const sourceForFlagged = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+      await sourceForFlagged.connect();
+      try {
+        const flagged = await readFlaggedTables(sourceForFlagged);
+        const allTables = await readSourceTables(sourceForFlagged);
+        const { resolved } = await resolveFlaggedTables(
+          allTables,
+          flagged.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
+        );
+        tablesToProcess = resolved.map((t) => t.table);
+        logger.info(
+          `${flagged.length} registro(s) em ss009, ${resolved.length} tabela(s) fisica(s) resolvida(s)`
+        );
+      } finally {
+        try { await sourceForFlagged.end(); } catch { /* ignore */ }
+      }
+    }
+
+    // Conectar ao destino para leitura de dependências (FKs, sequências, triggers)
+    // que devem ser analisadas no banco destino, não no fonte.
+    destForDeps = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+    await destForDeps.connect();
+
+    const snapshot = await readSourceStructures(tablesToProcess, destForDeps);
     const outcome = await applyStructuresToDest(snapshot);
     if (!outcome.success) {
+      try { await destForDeps?.end(); } catch { /* ignore */ }
       return {
         success: false,
         message: 'Erro na sincronizacao direta banco-a-banco (transacao revertida)',
@@ -1885,6 +1922,7 @@ async function applySchema(
     const data = await runDataExportForStructures(snapshot);
     logDataPhaseResult(data);
     if (!data.success) {
+      try { await destForDeps?.end(); } catch { /* ignore */ }
       return {
         success: false,
         message: `${successMessage}: estrutura aplicada, mas falhou a exportação de dados`,
@@ -1895,6 +1933,8 @@ async function applySchema(
       };
     }
 
+    try { await destForDeps?.end(); } catch { /* ignore */ }
+
     return {
       success: true,
       message: successMessage,
@@ -1903,6 +1943,7 @@ async function applySchema(
       data,
     };
   } catch (error) {
+    try { await destForDeps?.end(); } catch { /* ignore */ }
     const message = toMessage(error);
     logger.error(`Erro na sincronizacao direta banco-a-banco: ${message}`);
     return {
@@ -1935,11 +1976,41 @@ export async function directImportFromSourceToDest(tableNames?: string[]): Promi
  * e exporta os dados das tabelas marcadas com export=1 em public.ss009.
  */
 export async function directSyncFromSourceToDest(tableNames?: string[]): Promise<SyncResult> {
+  let destForDeps: Client | null = null;
   try {
     logger.info('Iniciando sincronizacao direta banco-a-banco');
 
+    // Fase 0: Identificar tabelas marcadas em ss009 (table_sys=1 ou export=1)
+    // A lista completa de tabelas do banco é lida apenas para comparação/resolução de nomes físicos,
+    // não para determinar o que será processado.
+    let tablesToProcess: string[] | undefined = tableNames;
+    if (!tableNames || tableNames.length === 0) {
+      logger.info('Fase 0/3: Lendo ss009 do banco fonte para identificar tabelas marcadas para exportacao');
+      const sourceForFlagged = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+      await sourceForFlagged.connect();
+      try {
+        const flagged = await readFlaggedTables(sourceForFlagged);
+        const allTables = await readSourceTables(sourceForFlagged);
+        const { resolved } = await resolveFlaggedTables(
+          allTables,
+          flagged.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
+        );
+        tablesToProcess = resolved.map((t) => t.table);
+        logger.info(
+          `Fase 0/3 concluida: ${flagged.length} registro(s) em ss009, ${resolved.length} tabela(s) fisica(s) resolvida(s) para processamento`
+        );
+      } finally {
+        try { await sourceForFlagged.end(); } catch { /* ignore */ }
+      }
+    }
+
+    // Conectar ao destino para leitura de dependências (FKs, sequências, triggers)
+    // que devem ser analisadas no banco destino, não no fonte.
+    destForDeps = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+    await destForDeps.connect();
+
     logger.info('Fase 1/3: Lendo estrutura do banco fonte');
-    const snapshot = await readSourceStructures(tableNames);
+    const snapshot = await readSourceStructures(tablesToProcess, destForDeps);
     const structures = snapshot.structures;
     logger.success(
       `Fase 1/3 concluida: ${structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) lida(s) do banco fonte`
@@ -1948,6 +2019,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
     logger.info('Fase 2/3: Aplicando estrutura no banco destino');
     const outcome = await applyStructuresToDest(snapshot);
     if (!outcome.success) {
+      try { await destForDeps?.end(); } catch { /* ignore */ }
       return {
         success: false,
         message: 'Erro na sincronizacao direta banco-a-banco (transacao revertida)',
@@ -1963,6 +2035,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
     const data = await runDataExportForStructures(snapshot);
     logDataPhaseResult(data);
     if (!data.success) {
+      try { await destForDeps?.end(); } catch { /* ignore */ }
       return {
         success: false,
         message: 'Sincronizacao direta banco-a-banco: estrutura aplicada, mas falhou a exportação de dados',
@@ -1976,6 +2049,8 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
     }
     logger.success(`Fase 3/3 concluida: exportação de dados concluída`);
 
+    try { await destForDeps?.end(); } catch { /* ignore */ }
+
     return {
       success: true,
       message: 'Sincronizacao direta banco-a-banco concluida com sucesso',
@@ -1986,6 +2061,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
       data,
     };
   } catch (error) {
+    try { await destForDeps?.end(); } catch { /* ignore */ }
     const message = toMessage(error);
     logger.error(`Erro na sincronizacao direta banco-a-banco: ${message}`);
     return {
