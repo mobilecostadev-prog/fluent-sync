@@ -154,6 +154,51 @@ node dist/index.js import:supabase clientes,pedidos
 - Funções de trigger são recriadas com `CREATE OR REPLACE FUNCTION` (podem sobrescrever uma função de mesmo nome no destino).
 - Tabelas com colunas `NOT NULL` sem default não podem ter a coluna adicionada a uma tabela já existente com dados.
 
+## 🏗️ Aplicação do catálogo do dicionário Delphi (views, procedures e sequências)
+
+Além da estrutura física (tabelas, colunas, constraints, índices e triggers), o sync aplica os objetos do catálogo do Fluent Delphi armazenados nas tabelas `ss*` do banco fonte. Essa aplicação ocorre dentro da mesma transação de destino, nas fases 5–7:
+
+### Fase Dicionário (antes da fase 1)
+O conteúdo das tabelas do dicionário (`ss*` com coluna `stamp_`, ex.: `ss001`, `ss002`, ..., `ss036`) é sincronizado da fonte para o destino por comparação de `stamp_` (upsert baseado na chave primária):
+- registro ausente no destino → `INSERT` preservando o `stamp_` da fonte;
+- `stamp_` da fonte maior que o do destino → `UPDATE`;
+- caso contrário → mantido o registro do destino.
+
+Tabelas sem chave primária utilizável (ex.: `ss028`, `ss1600000000`) são ignoradas com aviso (`WARN`). Tabelas que ainda não existem no destino são sincronizadas novamente após a fase 1, quando já foram criadas.
+
+### Fase 5/7 — Procedures e funções (ss036)
+Procedures e funções armazenadas em `ss036` são aplicadas com `CREATE OR REPLACE FUNCTION`, seguindo a lógica do Delphi (`uImportCatalogApi.LoadProcedures` / `ApplyProcedure`):
+- O nome físico da rotina segue o `modo` de `ss036` mais `FLUENT_COMPANY_CODE` e `FLUENT_BRANCH_MASKED`:
+  - `modo 0`: `rotina`
+  - `modo 1`: `rotina` + `FLUENT_COMPANY_CODE` + `000`
+  - `modo 2`: `rotina` + `FLUENT_COMPANY_CODE` + `FLUENT_BRANCH_MASKED`
+- Validação de exclusividade: rotinas compartilhadas (`modo 1`) ou padrão (`modo 0`) que referenciem tabelas exclusivas (`ss009.modo = 2`) não são aplicadas (erro gravado em `WARN`).
+- Referências `ALIAS####???` a outras rotinas são traduzidas para o nome físico da rotina referenciada, usando o `modo` de cada uma.
+- Rotinas já existentes no destino são ignoradas (idempotente).
+
+### Fase 6/7 — Views do catálogo (ss009)
+Views (`ss009.view = 1`, `status = 0`) são criadas com `CREATE [MATERIALIZED] VIEW nome AS <viewsql>`, com tradução alinhada com `TSysUtils.Translate` / `s_parser` do Delphi:
+- `[(ALIAS)]` → nome físico da tabela (conforme `ss009.modo`).
+- `ALIAS####???` / `ALIAS####000` → nome físico da rotina referenciada (conforme `ss036.modo`).
+- `???` → código da filial (apenas `modo 2`); `####` → código da empresa.
+- Views compartilhadas (`modo 1`) ou padrão (`modo 0`) que referenciem tabelas exclusivas não são criadas.
+- Views são aplicadas em múltiplas passadas (até 10) para resolver dependências entre views (a ordem do catálogo não é topológica).
+
+### Fase 7/7 — Sequências do dicionário (ss006)
+Sequências em `ss006` são criadas com `CREATE SEQUENCE nome INCREMENT BY <increment> START WITH <startvalue>`:
+- O nome físico segue o `modo` da sequência, `FLUENT_COMPANY_CODE` e `FLUENT_BRANCH_MASKED`, com o sufixo `seq`.
+- Quando há uma `rotina` associada, o valor inicial é obtido executando essa rotina na fonte (nome físico da rotina conforme `ss036.modo`); caso contrário, usa `startvalue` de `ss006`.
+
+### Configuração de empresa e filial
+Os sufixos dos nomes físicos nos modos 1 e 2 vêm de variáveis de ambiente:
+
+| Variável | Descrição | Padrão |
+|----------|-----------|--------|
+| `FLUENT_COMPANY_CODE` | Código da empresa usado para compor nomes físicos no modo 1 e modo 2 | `0000` |
+| `FLUENT_BRANCH_MASKED` | Máscara da filial (StrZero(Code, 3)) usada no modo 2 | `001` |
+
+Cada objeto do catálogo é aplicado dentro de um **SAVEPOINT** próprio, de modo que a falha de um objeto individual (ex.: tipo ausente, sintaxe inválida) não aborta a transação inteira — o objeto é marcado com `WARN` e o sync prossegue.
+
 ## 🗄️ Estrutura de Dados (metadados locais)
 
 | Tabela Delphi | Model Prisma | Descrição |
