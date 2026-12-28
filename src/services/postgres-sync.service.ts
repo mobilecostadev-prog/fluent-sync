@@ -1202,19 +1202,31 @@ interface TableColumnMeta {
   defaultExpr: string | null;
 }
 
-async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
+type FlaggedTablesMode = 'table-sys-or-export' | 'export-only';
+
+/**
+ * Lê as tabelas marcadas em public.ss009 do banco fonte.
+ * - 'table-sys-or-export' (padrão): table_sys = 1 OR export = 1 — usado para identificar
+ *   tabelas de sistema a processar (estrutura, drop).
+ * - 'export-only': export = 1 — usado exclusivamente para a exportação de dados.
+ */
+async function readFlaggedTables(
+  source: Client,
+  mode: FlaggedTablesMode = 'table-sys-or-export'
+): Promise<FlaggedTableRow[]> {
   const reg = await source.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
   if (reg.rows[0]?.reg == null) {
     throw new Error(
       `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas marcadas para exportação (table_sys=1 ou export=1).`
     );
   }
+  const whereClause = mode === 'export-only' ? 'export = 1' : '(table_sys = 1 OR export = 1)';
   const { rows } = await source.query(
     `SELECT codtable AS "codtable",
             descricao AS "descricao",
             COALESCE("view", 0)::int AS "view"
        FROM ${qualified('ss009')}
-      WHERE (table_sys = 1 OR export = 1)
+      WHERE ${whereClause}
         AND status = 0
         AND COALESCE("view", 0) = 0
       ORDER BY codtable`
@@ -1223,15 +1235,16 @@ async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
 }
 
 /**
- * Lê as tabelas marcadas para exportação (table_sys=1 ou export=1) diretamente do banco
+ * Lê as tabelas marcadas para exportação de dados (apenas export=1) diretamente do banco
  * destino, a partir das tabelas de dicionário ss* já sincronizadas (Fase Dicionário).
  * Isso evita ler ss009 do banco fonte para determinar quais tabelas físicas exportar.
+ * A exportação de dados considera somente registros com export=1 (não table_sys=1).
  */
 async function readFlaggedTablesFromDest(dest: Client): Promise<FlaggedTableRow[]> {
   const reg = await dest.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
   if (reg.rows[0]?.reg == null) {
     throw new Error(
-      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco destino; não é possível identificar as tabelas marcadas para exportação (table_sys=1 ou export=1).`
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco destino; não é possível identificar as tabelas marcadas para exportação (export=1).`
     );
   }
   const { rows } = await dest.query(
@@ -1239,7 +1252,7 @@ async function readFlaggedTablesFromDest(dest: Client): Promise<FlaggedTableRow[
             descricao AS "descricao",
             COALESCE("view", 0)::int AS "view"
        FROM ${qualified('ss009')}
-      WHERE (table_sys = 1 OR export = 1)
+      WHERE export = 1
         AND status = 0
         AND COALESCE("view", 0) = 0
       ORDER BY codtable`
@@ -1499,7 +1512,7 @@ async function adjustSequencesForTable(dest: Client, tableName: string): Promise
 }
 
 /**
- * Exporta os dados das tabelas marcadas com table_sys=1 ou export=1 em public.ss009 do banco fonte
+ * Exporta os dados das tabelas marcadas com export=1 em public.ss009 do banco fonte
  * para o banco destino. As tabelas selecionadas têm os dados existentes substituídos
  * dentro de uma única transação no destino.
  */
@@ -1538,16 +1551,16 @@ export async function directExportDataFromSourceToDest(
       dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
       await dest.connect();
       logger.info(
-        'Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009" do destino'
+        'Exportação de dados: consultando registros com (export=1) em "public.ss009" do destino'
       );
       flagged = await readFlaggedTablesFromDest(dest);
       flaggedTables = flagged.length;
       allTables = await readSourceTables(dest);
     } else {
       logger.info(
-        'Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009" do fonte'
+        'Exportação de dados: consultando registros com (export=1) em "public.ss009" do fonte'
       );
-      flagged = await readFlaggedTables(source);
+      flagged = await readFlaggedTables(source, 'export-only');
       flaggedTables = flagged.length;
       allTables = await readSourceTables(source);
     }
@@ -1556,7 +1569,7 @@ export async function directExportDataFromSourceToDest(
     resolvedTables = resolved.length;
     unresolvedTables = unresolved.length;
     logger.info(
-      `Tabelas com ss009.table_sys=1 ou export=1: ${flagged.length} registro(s); ${resolved.length} tabela(s) física(s) resolvida(s); ${unresolved.length} ignorada(s) sem tabela física`
+      `Tabelas com ss009.export=1: ${flagged.length} registro(s); ${resolved.length} tabela(s) física(s) resolvida(s); ${unresolved.length} ignorada(s) sem tabela física`
     );
 
     let selected = resolved;
@@ -1569,13 +1582,13 @@ export async function directExportDataFromSourceToDest(
         for (const name of wanted) {
           if (!resolvedSet.has(name)) {
             logger.warn(
-              `  Tabela "${name}" solicitada no filtro não será exportada: não está marcada com table_sys=1 ou export=1 em ss009 ou não foi resolvida`
+              `  Tabela "${name}" solicitada no filtro não será exportada: não está marcada com export=1 em ss009 ou não foi resolvida`
             );
           }
         }
       }
       logger.info(
-        `Filtro de dados: ${selected.length} de ${resolved.length} tabela(s) marcada(s) com table_sys=1 ou export=1 selecionada(s)`
+        `Filtro de dados: ${selected.length} de ${resolved.length} tabela(s) marcada(s) com export=1 selecionada(s)`
       );
     }
     selectedTables = selected.length;
@@ -1583,7 +1596,7 @@ export async function directExportDataFromSourceToDest(
     if (selected.length === 0) {
       await source.query('ROLLBACK');
       const message =
-        'Nenhuma tabela marcada com table_sys=1 ou export=1 em ss009 foi selecionada para exportação de dados';
+        'Nenhuma tabela marcada com export=1 em ss009 foi selecionada para exportação de dados';
       logger.warn(message);
       return {
         success: true,
@@ -1854,7 +1867,7 @@ export async function directExportDataFromSourceToDest(
 
 function logDataPhaseResult(data: DataExportResult): void {
   logger.info(
-    `Dados (ss009.table_sys=1 ou export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
+    `Dados (ss009.export=1): ${data.copiedTables} tabela(s) copiada(s), ${data.rowsCopied} linha(s), ` +
       `${data.skippedTables} ignorada(s), ${data.unresolvedTables} sem tabela física`
   );
 }
@@ -1862,7 +1875,7 @@ function logDataPhaseResult(data: DataExportResult): void {
 async function runDataExportForStructures(
   snapshot: SourceSnapshot
 ): Promise<DataExportResult> {
-  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.table_sys=1 ou export=1)');
+  logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.export=1)');
   return directExportDataFromSourceToDest(
     snapshot.structures.map((s) => s.table.name),
     { warnUnselected: false, flaggedFromDest: true }
@@ -2031,7 +2044,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
       `Fase 2/3 concluida: ${structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) aplicada(s) no banco destino`
     );
 
-    logger.info('Fase 3/3: Exportando dados das tabelas com ss009.table_sys=1 ou export=1');
+    logger.info('Fase 3/3: Exportando dados das tabelas com ss009.export=1');
     const data = await runDataExportForStructures(snapshot);
     logDataPhaseResult(data);
     if (!data.success) {
