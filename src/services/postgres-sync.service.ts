@@ -63,6 +63,8 @@ export interface DataExportResult {
 export interface DataExportOptions {
   /** Avisar individualmente quando um nome do filtro não estiver marcado com export=1 */
   warnUnselected?: boolean;
+  /** Ler as tabelas marcadas de ss009 do banco destino (dicionários já sincronizados) em vez do fonte */
+  flaggedFromDest?: boolean;
 }
 
 export interface SyncResult {
@@ -1215,6 +1217,31 @@ async function readFlaggedTables(source: Client): Promise<FlaggedTableRow[]> {
 }
 
 /**
+ * Lê as tabelas marcadas para exportação (table_sys=1 ou export=1) diretamente do banco
+ * destino, a partir das tabelas de dicionário ss* já sincronizadas (Fase Dicionário).
+ * Isso evita ler ss009 do banco fonte para determinar quais tabelas físicas exportar.
+ */
+async function readFlaggedTablesFromDest(dest: Client): Promise<FlaggedTableRow[]> {
+  const reg = await dest.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
+  if (reg.rows[0]?.reg == null) {
+    throw new Error(
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco destino; não é possível identificar as tabelas marcadas para exportação (table_sys=1 ou export=1).`
+    );
+  }
+  const { rows } = await dest.query(
+    `SELECT codtable AS "codtable",
+            descricao AS "descricao",
+            COALESCE("view", 0)::int AS "view"
+       FROM ${qualified('ss009')}
+      WHERE (table_sys = 1 OR export = 1)
+        AND status = 0
+        AND COALESCE("view", 0) = 0
+      ORDER BY codtable`
+  );
+  return rows as FlaggedTableRow[];
+}
+
+/**
  * Mapeia cada registro de ss009 (table_sys=1 ou export=1) para a tabela física do schema public.
  * Regra: nome exato em minúsculas ou prefixo seguido apenas de zeros e, opcionalmente, "1"
  * (ex.: A001 -> a0010000001, B00 -> b000000000).
@@ -1494,10 +1521,30 @@ export async function directExportDataFromSourceToDest(
     await source.connect();
     await source.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
 
-    logger.info('Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009"');
-    const flagged = await readFlaggedTables(source);
-    flaggedTables = flagged.length;
-    const allTables = await readSourceTables(source);
+    let flagged: FlaggedTableRow[];
+    let allTables: SourceTable[];
+    if (options.flaggedFromDest) {
+      // Ler ss009 do banco destino (dicionários já sincronizados na Fase Dicionário),
+      // evitando ler do fonte apenas para descobrir quais tabelas físicas exportar.
+      logger.info(
+        'Exportação de dados: conectando ao banco destino para leitura de ss009 (dicionários sincronizados)'
+      );
+      dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      await dest.connect();
+      logger.info(
+        'Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009" do destino'
+      );
+      flagged = await readFlaggedTablesFromDest(dest);
+      flaggedTables = flagged.length;
+      allTables = await readSourceTables(dest);
+    } else {
+      logger.info(
+        'Exportação de dados: consultando registros com (table_sys=1 ou export=1) em "public.ss009" do fonte'
+      );
+      flagged = await readFlaggedTables(source);
+      flaggedTables = flagged.length;
+      allTables = await readSourceTables(source);
+    }
     currentStep = 'resolução das tabelas marcadas com export=1';
     const { resolved, unresolved } = await resolveFlaggedTables(allTables, flagged);
     resolvedTables = resolved.length;
@@ -1812,7 +1859,7 @@ async function runDataExportForStructures(
   logger.info('Exportação de dados: iniciando fase de dados (tabelas com ss009.table_sys=1 ou export=1)');
   return directExportDataFromSourceToDest(
     snapshot.structures.map((s) => s.table.name),
-    { warnUnselected: false }
+    { warnUnselected: false, flaggedFromDest: true }
   );
 }
 

@@ -155,6 +155,19 @@ node dist/index.js import:supabase clientes,pedidos
 - Funções de trigger são recriadas com `CREATE OR REPLACE FUNCTION` (podem sobrescrever uma função de mesmo nome no destino).
 - Tabelas com colunas `NOT NULL` sem default não podem ter a coluna adicionada a uma tabela já existente com dados.
 
+### 📤 Exportação de dados baseada em ss009 (do destino)
+
+A exportação de dados das tabelas marcadas com `table_sys = 1` ou `export = 1` em `ss009` é feita **a partir do banco destino**, usando as tabelas de dicionário `ss*` já sincronizadas na Fase Dicionário. O fluxo é:
+
+1. **Lê `ss009` do destino** para identificar tabelas marcadas (`table_sys = 1` ou `export = 1`, `status = 0`, `view = 0`);
+2. **Resolve os nomes físicos** das tabelas no destino;
+3. **Conecta ao fonte** apenas para copiar os dados das tabelas identificadas;
+4. **Aplica no destino** dentro de uma transação: desabilita triggers, deleta dados existentes, copia via `COPY` streaming, ajusta sequências, reabilita triggers e valida constraints.
+
+Isso evita ler `ss009` do banco fonte apenas para descobrir quais tabelas físicas exportar, já que as tabelas de dicionário estão disponíveis no destino após a sincronização de estrutura.
+
+Para exportação direta (comando `export:data`), a leitura de `ss009` continua sendo feita do banco fonte.
+
 ### 🗑️ Remoção de objetos de sistema do catálogo
 
 O comando `drop:system:supabase` remove do banco de destino todas as tabelas, views e sequências cujos nomes estão sinalizados em `ss009` com `table_sys = 1` ou `export = 1` (e `status = 0` e `view = 0`).
