@@ -924,23 +924,20 @@ function toCreateIndexIfNotExists(indexDefinition: string): string {
 
 async function applyTable(client: Client, structure: SourceStructure): Promise<void> {
   const tableName = structure.table.name;
-  const existed = await tableExists(client, TARGET_SCHEMA, tableName);
+  // Cria tabela se não existir (IF NOT EXISTS é idempotente: sucesso se já existir)
+  // Isso evita query desnecessária de tableExists; o dicionário sincronizado no destino
+  // já define o que deveria estar lá, e esta operação apenas garante a existência.
+  await client.query(`CREATE TABLE IF NOT EXISTS ${qualified(tableName)} (\n  ${structure.columns.map(buildColumnDefinition).join(',\n  ') }\n)`);
+  logger.info(`  → Tabela "${tableName}" processada (IF NOT EXISTS)`);
 
-  if (!existed) {
-    const columnDefs = structure.columns.map(buildColumnDefinition);
-    await client.query(`CREATE TABLE ${qualified(tableName)} (\n  ${columnDefs.join(',\n  ')}\n)`);
-    logger.info(`  → Tabela "${tableName}" criada (${structure.columns.length} coluna(s))`);
-  } else {
-    // Sincronização não destrutiva: adiciona apenas colunas que ainda não existem no destino
-    logger.info(`  → Tabela "${tableName}" já existe no destino; verificando colunas e constraints`);
-    const existingColumns = await getExistingColumnNames(client, tableName);
-    for (const column of structure.columns) {
-      if (existingColumns.has(column.name)) continue;
-      await client.query(
-        `ALTER TABLE ${qualified(tableName)} ADD COLUMN ${buildColumnDefinition(column)}`
-      );
-      logger.info(`  → Coluna "${column.name}" adicionada em "${tableName}"`);
-    }
+  // Sincronização não destrutiva: adiciona apenas colunas que ainda não existem no destino
+  const existingColumns = await getExistingColumnNames(client, tableName);
+  for (const column of structure.columns) {
+    if (existingColumns.has(column.name)) continue;
+    await client.query(
+      `ALTER TABLE ${qualified(tableName)} ADD COLUMN ${buildColumnDefinition(column)}`
+    );
+    logger.info(`  → Coluna "${column.name}" adicionada em "${tableName}"`);
   }
 
   if (structure.table.comment) {
