@@ -982,9 +982,18 @@ function buildCreateSequenceSql(sequence: SourceSequence): string {
  * ciclo transacional, garantindo que o que já foi aplicado permaneça no banco destino
  * mesmo que uma fase posterior falhe.
  */
-async function commitCheckpoint(dest: Client, label: string): Promise<void> {
+/**
+ * Efetiva os objetos aplicados até aqui (checkpoint): COMMIT + BEGIN abre um novo
+ * ciclo transacional, garantindo que o que já foi aplicado permaneça no banco destino
+ * mesmo que uma fase posterior falhe.
+ * @param inTransaction flag atual de estado da transação (será definido como false após o COMMIT)
+ */
+async function commitCheckpoint(dest: Client, label: string, inTransaction: boolean): Promise<void> {
   await dest.query('COMMIT');
   logger.info(`[Checkpoint] COMMIT efetuado após ${label}`);
+  if (inTransaction) {
+    inTransaction = false;
+  }
   await dest.query('BEGIN');
 }
 
@@ -1006,12 +1015,20 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     logger.info('Transação iniciada no banco destino (BEGIN)');
     await dest.query(`CREATE SCHEMA IF NOT EXISTS ${quoteIdent(TARGET_SCHEMA)}`);
 
-    // -------------------------------------------------------------------------
-    // Fase -2: sincronização do dicionário (tabelas ss* com stamp_)
-    // Executada antes de estrutura/views/sequências/procedures. Tabelas que ainda
-    // não existem no destino (1ª execução) são sincronizadas após a Fase 1.
-    // -------------------------------------------------------------------------
-    logger.info('[Fase Dicionário] Sincronizando tabelas ss* com stamp_ na fonte');
+    // --------------------------------------------------------------
+    // ORDEM EXECUÇÃO GARANTIDA:
+    // 1. Sincronização do dicionário (tabelas ss* com stamp_) — DEVE ser
+    //    realizada ANTES da verificação/ aplicação da estrutura das tabelas,
+    //    para que as tabelas de dicionário (ss009, ss012, ss013, ss036, ss006,
+    //    etc.) no destino reflitam o estado fonte antes que tabelas, triggers,
+    //    procedures etc. sejam aplicadas. Isso garante que referências cruzadas
+    //    e defaults de sequência sejam resolvidos corretamente.
+    // 2. Aplicação da estrutura (tabelas, colunas, constraints, índices, triggers)
+    //    — ocorre APENAS depois da sincronização do dicionário, usando o dicionário
+    //    do destino que acabou de ser populado.
+    // 3. Exportação de dados — usa ss009.export=1 do destino (já sincronizado).
+    // --------------------------------------------------------------
+    logger.info('[Fase Dicionário] Sincronizando tabelas ss* com stamp_ na fonte (ORDEM: dicionario PRIMEIRO -> estrutura DEPOIS)');
     const dictSyncFirst = await syncDictionaryByStamp(source, dest);
     logger.info(
       `[Fase Dicionário] ${dictSyncFirst.inserted} inserido(s), ${dictSyncFirst.updated} atualizado(s), ` +
@@ -1019,7 +1036,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     );
     
     // Efetivar dicionário inicial como checkpoint
-    await commitCheckpoint(dest, 'sincronização do dicionário inicial');
+    await commitCheckpoint(dest, 'sincronização do dicionário inicial', inTransaction);
 
     // Fase 0: sequências referenciadas por defaults de coluna e funções de trigger
     if (sequences.length > 0) {
@@ -1040,7 +1057,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       }
       
       // Efetivar sequências como checkpoint
-      await commitCheckpoint(dest, 'sequências (Fase 0/4)');
+      await commitCheckpoint(dest, 'sequências (Fase 0/4)', inTransaction);
     }
 
     // Fase 1: tabelas, colunas, comentários e constraints (exceto FK)
@@ -1066,7 +1083,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     }
 
     // Efetivar tabelas como checkpoint antes de prosseguir
-    await commitCheckpoint(dest, 'Fase 1/4 tabelas');
+    await commitCheckpoint(dest, 'Fase 1/4 tabelas', inTransaction);
 
     // Retomada da sincronização do dicionário para tabelas ss* que não existiam no
     // destino antes da Fase 1 (agora criadas como tabelas vazias).
@@ -1095,7 +1112,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     }
 
     // Efetivar índices como checkpoint
-    await commitCheckpoint(dest, 'Índices (Fase 2/4)');
+    await commitCheckpoint(dest, 'Índices (Fase 2/4)', inTransaction);
 
     // Fase 3: chaves estrangeiras (depois que todas as tabelas referenciadas e
     // seus índices únicos existem)
@@ -1128,7 +1145,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     }
 
     // Efetivar triggers como checkpoint
-    await commitCheckpoint(dest, 'Triggers (Fase 4/4)');
+    await commitCheckpoint(dest, 'Triggers (Fase 4/4)', inTransaction);
 
     // -------------------------------------------------------------------------
     // Fase 5: rotinas/procedures do dicionário (ss036)
@@ -1143,7 +1160,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         `${procOutcome.failed} falha(s)`
     );
     // Efetivar procedures como checkpoint
-    await commitCheckpoint(dest, 'Procedures (Fase 5/7)');
+    await commitCheckpoint(dest, 'Procedures (Fase 5/7)', inTransaction);
 
     // -------------------------------------------------------------------------
     // Fase 6: views do catálogo (ss009: status=0, view=1, viewtype 0/1)
@@ -1155,7 +1172,7 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
       `[Fase 6/7] Views: ${viewsOutcome.created} criada(s), ${viewsOutcome.skipped} ignorada(s)`
     );
     // Efetivar views como checkpoint
-    await commitCheckpoint(dest, 'Views (Fase 6/7)');
+    await commitCheckpoint(dest, 'Views (Fase 6/7)', inTransaction);
 
     // -------------------------------------------------------------------------
     // Fase 7: sequências do dicionário (ss006)
