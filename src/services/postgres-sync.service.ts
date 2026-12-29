@@ -930,6 +930,34 @@ async function tableExists(client: Client, schema: string, table: string): Promi
   return rows[0]?.reg != null;
 }
 
+async function validateTablesExistInDestination(snapshot: SourceSnapshot, dest: Client): Promise<{ success: boolean; error?: string }> {
+  const { structures } = snapshot;
+  let missingTables: Array<{ table: string }> = [];
+  let allFound = true;
+
+  for (const struct of structures) {
+    const tableName = struct.table?.name;
+    if (!tableName) {
+      continue;
+    }
+    const exists = await tableExists(dest, TARGET_SCHEMA, tableName);
+    if (!exists) {
+      allFound = false;
+      missingTables.push({ table: tableName });
+    }
+  }
+
+  if (!allFound) {
+    const missingSummary = missingTables
+      .map((m) => m.table)
+      .slice(0, 20)
+      .join(', ');
+    return { success: false, error: `Tabelas nao encontradas no schema "${TARGET_SCHEMA}" do destino: ${missingSummary}` };
+  }
+
+  return { success: true };
+}
+
 async function getExistingColumnNames(client: Client, tableName: string): Promise<Set<string>> {
   const { rows } = await client.query(
     `SELECT a.attname AS name
@@ -1128,7 +1156,8 @@ async function commitCheckpoint(dest: Client, label: string, inTransaction: bool
 }
 
 async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOutcome> {
-  const { structures, sequences } = snapshot;
+  let structures = snapshot.structures;
+  let sequences = snapshot.sequences;
   const results: TableSyncResult[] = [];
   logger.info(`Conectando ao banco destino: ${maskConnectionString(process.env.SUPABASE_DEST_URL)}`);
   const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
@@ -1167,6 +1196,18 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     
     // Efetivar dicionário inicial como checkpoint
     await commitCheckpoint(dest, 'sincronização do dicionário inicial', inTransaction);
+ 
+    // **Releitura da estrutura do destino após o dicionário sincronizado**
+    // A partir daqui, a estrutura aplicada vem do PRÓPRIO banco destino, que
+    // agora contém as tabelas de dicionário (ss*) recém-sincronizadas — e não
+    // mais de um snapshot lido antes da sincronização do dicionário.
+    logger.info('[Fase Dicionário] Releitura da estrutura do destino (tabelas ss* já sincronizadas)');
+    const refreshedSnapshot = await readSourceStructures(undefined, dest);
+    structures = refreshedSnapshot.structures;
+    sequences = refreshedSnapshot.sequences;
+    logger.info(
+      `Estrutura relida do destino: ${structures.length} tabela(s), ${sequences.length} sequência(s)`
+    );
 
     // Fase 0: sequências referenciadas por defaults de coluna e funções de trigger
     if (sequences.length > 0) {
@@ -2149,21 +2190,42 @@ async function applySchema(
         results: outcome.results,
       };
     }
+    // Confirmacao estrutural: garantimos que a aplicacao de DDL foi confirmada
+    // via CHECKPOINT (COMMIT + BEGIN) antes de prosseguir para a exportacao de dados.
     logger.success(
       `${successMessage}: ${snapshot.structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) processada(s)`
     );
 
+    // Validacao: verifica se as tabelas esperadas existem no destino apos a aplicacao de estrutura.
+    // Isso evita que a exportacao de dados tente inserir em tabelas que nao foram criadas
+    // ou que tenham definicoes incompatibles.
+    const tablesValidated = await validateTablesExistInDestination(snapshot, destForDeps);
+    if (!tablesValidated.success) {
+      try { await destForDeps?.end(); } catch { /* ignore */ }
+      return {
+        success: false,
+        message: `${successMessage}: validacao de falhou - algumas tabelas nao foram encontradas no destino apos a aplicacao de estrutura`,
+        error: tablesValidated.error,
+        tablesProcessed: snapshot.structures.length,
+        results: outcome.results,
+        data: undefined,
+      };
+    }
+
+    // Apenas apos a confirmacao estrutural e validacao de tabelas, iniciamos a fase de exportacao de dados.
+    // Isso garante que todas as tabelas, colunas, indices e constraints estejam no destino
+    // antes de tentarmos inserir dados, evitando erros de FK, NOT NULL, defaults, etc.
     const data = await runDataExportForStructures(snapshot);
     logDataPhaseResult(data);
     if (!data.success) {
       try { await destForDeps?.end(); } catch { /* ignore */ }
       return {
         success: false,
-        message: `${successMessage}: estrutura aplicada, mas falhou a exportação de dados`,
+        message: `${successMessage}: estrutura aplicada com sucesso, mas falhou a exportacao de dados`,
         error: data.error,
         tablesProcessed: snapshot.structures.length,
         results: outcome.results,
-        data,
+        data: undefined,
       };
     }
 
@@ -2174,7 +2236,7 @@ async function applySchema(
       message: successMessage,
       tablesProcessed: snapshot.structures.length,
       results: outcome.results,
-      data,
+      data: undefined,
     };
   } catch (error) {
     try { await destForDeps?.end(); } catch { /* ignore */ }
