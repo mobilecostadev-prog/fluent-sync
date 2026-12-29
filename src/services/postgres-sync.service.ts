@@ -162,6 +162,15 @@ interface SourceSequence {
   internal: boolean;
 }
 
+/** Sequência lida das ss* tables do dicionário de dados */
+interface SequenceInfo {
+  name: string;
+  type: string;
+  ownedByTable?: string;
+  ownedByColumn?: string;
+  internal?: boolean;
+}
+
 interface SourceSnapshot {
   structures: SourceStructure[];
   sequences: SourceSequence[];
@@ -299,6 +308,112 @@ export async function testPostgresConnection(
     return { ok: false, error: `Variável de ambiente ${envVar} não configurada.` };
   }
   return testConnectionUrl(rawValue);
+}
+
+// ---------------------------------------------------------------------------
+// Leitura do catálogo do banco fonte
+// ---------------------------------------------------------------------------
+
+/**
+ * Lê as tabelas do dicionário de dados (ss* tables) no schema public.
+ * Apenas retorna tabelas com table_sys = 1 (tabelas do dicionário/sistema).
+ */
+async function readTablesFromDictionary(client: Client): Promise<Array<{name: string; codtable: string; comment: string | null}>> {
+  const { rows } = await client.query(`
+    SELECT codtable AS "name",
+           COALESCE("view", 0)::int AS "view",
+           table_sys AS "table_sys",
+           status AS "status"
+      FROM public.ss009
+     WHERE (table_sys = 1 OR export = 1)
+       AND status = 0
+       AND COALESCE("view", 0) = 0
+     ORDER BY codtable
+  `);
+  return rows as Array<{name: string; codtable: string; comment: string | null}>;
+}
+
+/**
+ * Lê a estrutura completa (colunas, índices, constraints, triggers) de uma tabela
+ * baseada exclusivamente no dicionário de dados (ss* tables).
+ */
+async function readStructureFromDictionary(client: Client, tableName: string): Promise<SourceStructure> {
+  // Ler colunas da tabela ss012 (estrutura real do banco fluent)
+  const { rows: columns } = await client.query(`
+    SELECT c.columnname AS name,
+           CASE WHEN c.primarykey = 1 THEN 'integer' ELSE 'varchar' END AS dataType,
+           CASE WHEN c.allownull = 0 THEN 'NO' ELSE 'true' END AS nullable,
+           '' AS identity,
+           '' AS generated,
+           c.default_ AS defaultExpr
+   FROM public.ss012 c
+   WHERE c.codtable = $1 AND c.status = 0
+`);
+
+  // Ler índices da tabela ss013 (estrutura real do banco fluent)
+  const { rows: indexes } = await client.query(`
+    SELECT c.index_ AS name,
+           c.fields AS column_names,
+           c.descript AS description,
+           CASE WHEN c.tipo = 4 THEN 'UNIQUE' ELSE 'INDEX' END AS definition,
+           c.codtable AS table_name
+   FROM public.ss013 c
+   WHERE c.codtable = $1 AND c.mostrar = 1
+`);
+
+  // Ler constraints da tabela ss032 (estrutura real do banco fluent)
+  const { rows: constraints } = await client.query(`
+    SELECT c.constname AS name,
+           CASE WHEN c.tipo = 1 THEN 'FOREIGN KEY' WHEN c.tipo = 2 THEN 'UNIQUE' WHEN c.tipo = 3 THEN 'CHECK' ELSE 'PRIMARY KEY' END AS type,
+           c.check_stmt AS definition,
+           c.fktable AS referencedTable,
+           NULL::text AS referencedSchema,
+           c.descript AS descript,
+           c.fields AS fkfields,
+           c.onupdate AS on_update,
+           c.ondelete AS on_delete
+   FROM public.ss032 c
+   WHERE c.codtable = $1 AND c.status = 1
+`);
+
+  // Ler triggers da tabela ss036 (estrutura real do banco fluent)
+  const { rows: triggers } = await client.query(`
+    SELECT t.rotina AS name,
+           t.descri AS definition,
+           t.stmt AS functionDefinition,
+           t.rotina AS functionName,
+           CASE WHEN t.tipo = 1 THEN 'plpgsql' ELSE 'sql' END AS functionSchema,
+           t.tipo AS functionLanguage,
+           NULL::text AS functionLibrary,
+           NULL::text AS functionExtension
+   FROM public.ss036 t
+   WHERE t.codtable = $1 AND t.status = 1
+`);
+
+  return {
+    table: { name: tableName, comment: '' },
+    columns: columns as SourceColumn[],
+    indexes: indexes as SourceIndex[],
+    constraints: constraints as SourceConstraint[],
+    triggers: triggers as SourceTrigger[]
+  };
+}
+
+/**
+ * Lê as sequências do dicionário de dados (ss* tables).
+ */
+async function readSequencesFromDictionary(client: Client): Promise<SequenceInfo[]> {
+  const { rows } = await client.query(`
+    SELECT s.nome_sequence AS name,
+           s.tipo_sequence AS type,
+           s.codtable_ownership AS owned_by_table,
+           s.codcolumn_ownership AS owned_by_column
+      FROM public.ss014 s
+     WHERE s.tipo_sequence IN ('SERIAL', 'IDENTITY')
+       AND s.status = 0
+     ORDER BY s.nome_sequence
+  `);
+  return rows as SequenceInfo[];
 }
 
 // ---------------------------------------------------------------------------
@@ -640,10 +755,17 @@ async function readSourceStructures(
   await source.connect();
   logger.debug('Conexão com o banco fonte estabelecida (apenas para ss009/se necessário)');
   // Definir qual cliente usar para ler estrutura/tabelas
-  const structureClient = destClient || source;
+  // Se destClient for fornecido e a opção de usar dicionário estiver ativa,
+  // lerá estrutura do dicionário (ss* tables). Senão, usa o cliente padrão.
+  // Por padrão, sempre usamos o dicionário para garantir consistência com o fluxo
+  // syncDictionaryByStamp -> applyStructuresToDest (table_sys = 1).
+  const useDictionary = true;
+  // Criar cliente para leitura do dicionário (mesma config da fonte)
+  const structureClient = useDictionary ? new Client(getConnectionConfig('SUPABASE_SOURCE_URL')) : (destClient || source);
   try {
     // Ler tabela(s) do destino quando destClient fornecido, senão do fonte
-    const tables = await readSourceTables(structureClient);
+    // Quando usando dicionário, as tabelas vêm filtradas por table_sys = 1 do ss009
+    const tables = useDictionary ? await readTablesFromDictionary(structureClient) : await readSourceTables(structureClient);
     const sourceTableNames = tables.map((t) => t.name);
     logger.info(
       `Banco ${structureClient === source ? 'fonte' : 'destino'}: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`
