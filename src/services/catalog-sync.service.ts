@@ -1,7 +1,15 @@
 import { Client } from 'pg';
 import { logger } from './logger';
+import { runWithSessions, getSyncConcurrency } from './async-pool';
 
 const SCHEMA = 'public';
+
+export interface CatalogApplyOptions {
+  /** Número de sessões simultâneas (padrão: FLUENT_SYNC_CONCURRENCY ou 10). */
+  concurrency?: number;
+  /** Fábrica de sessões independentes conectadas ao banco destino. */
+  createSession?: () => Promise<Client>;
+}
 
 function quoteIdent(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
@@ -514,7 +522,11 @@ async function objectExists(client: Client, name: string): Promise<boolean> {
   return rows[0]?.reg != null;
 }
 
-export async function applyCatalogViews(source: Client, dest: Client): Promise<{ created: number; skipped: number }> {
+export async function applyCatalogViews(
+  source: Client,
+  dest: Client,
+  options: CatalogApplyOptions = {}
+): Promise<{ created: number; skipped: number }> {
   const { rows } = await source.query(
     `SELECT codtable, descricao, modo, viewtype, viewsql
        FROM ${qualified('ss009')}
@@ -601,37 +613,81 @@ export async function applyCatalogViews(source: Client, dest: Client): Promise<{
 
   // Várias passadas: views podem depender de outras views criadas depois delas
   // (a ordem do catálogo não é topológica). Repetimos até não haver progresso.
+  const parallelViews =
+    Boolean(options.createSession) && getSyncConcurrency(options.concurrency) > 1;
   let remaining = pending;
   let pass = 0;
   while (remaining.length > 0 && pass < 10) {
     pass += 1;
     const next: PendingView[] = [];
-    for (const view of remaining) {
-      const kindSql = view.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW';
-      const createResult = await runInSavepoint(dest, `view_${view.viewName}`, async () => {
-        await dest.query(`CREATE ${kindSql} ${qualified(view.viewName)} AS ${view.sql}`);
+
+    if (parallelViews && options.createSession) {
+      // Criação das views desta passada em sessões independentes (autocommit).
+      // Views que dependem de outras ainda não criadas falham e são tentadas
+      // novamente na próxima passada.
+      const run = await runWithSessions(remaining, {
+        concurrency: options.concurrency,
+        createSession: options.createSession,
+        stopOnError: false,
+        handler: async (view, client) => {
+          const kindSql = view.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW';
+          await client.query(`CREATE ${kindSql} ${qualified(view.viewName)} AS ${view.sql}`);
+          if (view.descricao) {
+            try {
+              await client.query(
+                `COMMENT ON ${kindSql} ${qualified(view.viewName)} IS ${quoteLiteral(view.descricao)}`
+              );
+            } catch (error) {
+              logger.debug(
+                `  Comentário da view "${view.viewName}" não aplicado: ${toMessage(error)}`
+              );
+            }
+          }
+        },
       });
-      if (!createResult.ok) {
-        next.push(view);
-        logger.debug(
-          `  View "${view.viewName}" adiada (passada ${pass}): ${toMessage(createResult.error)}`
-        );
-        continue;
-      }
-
-      created += 1;
-      logger.info(`  View ${view.isMaterialized ? 'materializada ' : ''}"${view.viewName}" criada (modo ${view.modo}).`);
-
-      if (view.descricao) {
-        const commentKind = view.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW';
-        const descricao = view.descricao;
-        await runInSavepoint(dest, `comment_${view.viewName}`, async () => {
-          await dest.query(
-            `COMMENT ON ${commentKind} ${qualified(view.viewName)} IS ${quoteLiteral(descricao)}`
+      for (const result of run) {
+        const view = remaining[result.index];
+        if (!result.ok) {
+          next.push(view);
+          logger.debug(
+            `  View "${view.viewName}" adiada (passada ${pass}): ${toMessage(result.error)}`
           );
+          continue;
+        }
+        created += 1;
+        logger.info(
+          `  View ${view.isMaterialized ? 'materializada ' : ''}"${view.viewName}" criada (modo ${view.modo}).`
+        );
+      }
+    } else {
+      for (const view of remaining) {
+        const kindSql = view.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW';
+        const createResult = await runInSavepoint(dest, `view_${view.viewName}`, async () => {
+          await dest.query(`CREATE ${kindSql} ${qualified(view.viewName)} AS ${view.sql}`);
         });
+        if (!createResult.ok) {
+          next.push(view);
+          logger.debug(
+            `  View "${view.viewName}" adiada (passada ${pass}): ${toMessage(createResult.error)}`
+          );
+          continue;
+        }
+
+        created += 1;
+        logger.info(`  View ${view.isMaterialized ? 'materializada ' : ''}"${view.viewName}" criada (modo ${view.modo}).`);
+
+        if (view.descricao) {
+          const commentKind = view.isMaterialized ? 'MATERIALIZED VIEW' : 'VIEW';
+          const descricao = view.descricao;
+          await runInSavepoint(dest, `comment_${view.viewName}`, async () => {
+            await dest.query(
+              `COMMENT ON ${commentKind} ${qualified(view.viewName)} IS ${quoteLiteral(descricao)}`
+            );
+          });
+        }
       }
     }
+
     if (next.length === remaining.length) {
       // Sem progresso nesta passada: registrar os erros e encerrar
       for (const view of next) {
@@ -784,12 +840,14 @@ async function functionExists(dest: Client, name: string): Promise<boolean> {
 
 export async function applyCatalogProcedures(
   source: Client,
-  dest: Client
+  dest: Client,
+  options: CatalogApplyOptions = {}
 ): Promise<{ applied: number; skipped: number; failed: number }> {
   const procedures = await readCatalogProcedures(source);
   let applied = 0;
   let skipped = 0;
   let failed = 0;
+  const toApply: Array<{ physical: string; rotina: string; modo: number; sql: string }> = [];
 
   const tableInfo = await readTableAliasInfo(source);
   const tableAliases = toPhysicalMap(tableInfo);
@@ -891,18 +949,48 @@ export async function applyCatalogProcedures(
       continue;
     }
 
-    const applyResult = await runInSavepoint(dest, `proc_${physical}`, async () => {
-      // Normaliza tabs como o Delphi (ProcTranslate:2293) e executa o DDL.
-      const sqlToRun = translated.sql.replace(/\t/g, '   ');
-      await dest.query(sqlToRun);
+    // Normaliza tabs como o Delphi (ProcTranslate:2293) e executa o DDL.
+    const sqlToRun = translated.sql.replace(/\t/g, '   ');
+    toApply.push({ physical, rotina, modo, sql: sqlToRun });
+  }
+
+  const parallelProcedures =
+    Boolean(options.createSession) && getSyncConcurrency(options.concurrency) > 1;
+  if (parallelProcedures && options.createSession) {
+    logger.info(
+      `  Aplicando ${toApply.length} rotina(s) em ${getSyncConcurrency(options.concurrency)} sessões simultâneas`
+    );
+    const run = await runWithSessions(toApply, {
+      concurrency: options.concurrency,
+      createSession: options.createSession,
+      stopOnError: false,
+      handler: async (item, client) => {
+        await client.query(item.sql);
+      },
     });
-    if (!applyResult.ok) {
-      failed += 1;
-      logger.warn(`  Falha ao aplicar rotina "${physical}": ${toMessage(applyResult.error)}`);
-      continue;
+    for (const result of run) {
+      const item = toApply[result.index];
+      if (!result.ok) {
+        failed += 1;
+        logger.warn(`  Falha ao aplicar rotina "${item.physical}": ${toMessage(result.error)}`);
+        continue;
+      }
+      applied += 1;
+      logger.info(`  Rotina "${item.physical}" aplicada (modo ${item.modo}).`);
     }
-    applied += 1;
-    logger.info(`  Rotina "${physical}" aplicada (modo ${modo}).`);
+  } else {
+    for (const item of toApply) {
+      const applyResult = await runInSavepoint(dest, `proc_${item.physical}`, async () => {
+        await dest.query(item.sql);
+      });
+      if (!applyResult.ok) {
+        failed += 1;
+        logger.warn(`  Falha ao aplicar rotina "${item.physical}": ${toMessage(applyResult.error)}`);
+        continue;
+      }
+      applied += 1;
+      logger.info(`  Rotina "${item.physical}" aplicada (modo ${item.modo}).`);
+    }
   }
 
   return { applied, skipped, failed };

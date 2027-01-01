@@ -11,6 +11,7 @@ import {
   applyCatalogProcedures,
   physicalNameByModo,
 } from './catalog-sync.service';
+import { runWithSessions, runInTransaction, getSyncConcurrency } from './async-pool';
 
 // Carrega o .env da raiz do projeto (funciona tanto em src/services quanto em dist/services)
 config({ path: path.resolve(__dirname, '..', '..', '.env') });
@@ -1161,6 +1162,16 @@ async function commitCheckpoint(dest: Client, label: string, inTransaction: bool
   await dest.query('BEGIN');
 }
 
+/**
+ * Cria uma nova sessão (conexão) independente para o banco destino, usada pelos
+ * workers assíncronos das fases que podem ser executadas em paralelo.
+ */
+async function createDestWorkerSession(): Promise<Client> {
+  const client = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+  await client.connect();
+  return client;
+}
+
 async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOutcome> {
   let structures = snapshot.structures;
   let sequences = snapshot.sequences;
@@ -1242,26 +1253,45 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     }
 
     // Fase 1: tabelas, colunas, comentários e constraints (exceto FK)
+    // Executada com um pool de sessões independentes (padrão: 10 simultâneas).
+    const concurrency = getSyncConcurrency();
     logger.info(
-      `[Fase 1/4] Tabelas, colunas, comentários e constraints (${structures.length} tabela(s))`
+      `[Fase 1/4] Tabelas, colunas, comentários e constraints (${structures.length} tabela(s)) — ${concurrency} sessões simultâneas`
     );
-    let position = 0;
-    for (const structure of structures) {
-      currentTable = structure.table.name;
-      position += 1;
-      logger.info(`[Fase 1/4] (${position}/${structures.length}) Aplicando tabela "${currentTable}"`);
-      currentStep = `tabela "${currentTable}"`;
-      await applyTable(dest, structure);
-
-      results.push({
-        table: currentTable,
-        success: true,
-        columnsCount: structure.columns.length,
-        indexesCount: structure.indexes.length,
-        triggersCount: structure.triggers.length,
-        constraintsCount: structure.constraints.length,
-      });
+    const phase1 = await runWithSessions(structures, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: true,
+      handler: async (structure, client) => {
+        const tableName = structure.table.name;
+        logger.info(`[Fase 1/4] Aplicando tabela "${tableName}"`);
+        await runInTransaction(client, () => applyTable(client, structure));
+        return tableName;
+      },
+    });
+    let phase1Failure: { table: string; error: unknown } | null = null;
+    for (const result of phase1) {
+      const structure = structures[result.index];
+      const tableName = structure.table.name;
+      if (result.ok) {
+        results.push({
+          table: tableName,
+          success: true,
+          columnsCount: structure.columns.length,
+          indexesCount: structure.indexes.length,
+          triggersCount: structure.triggers.length,
+          constraintsCount: structure.constraints.length,
+        });
+      } else if (!phase1Failure) {
+        phase1Failure = { table: tableName, error: result.error };
+      }
     }
+    if (phase1Failure) {
+      currentTable = phase1Failure.table;
+      currentStep = `tabela "${phase1Failure.table}"`;
+      throw new Error(toMessage(phase1Failure.error));
+    }
+    logger.success(`[Fase 1/4] ${structures.length} tabela(s) aplicada(s) em paralelo`);
 
     // Efetivar tabelas como checkpoint antes de prosseguir
     await commitCheckpoint(dest, 'Fase 1/4 tabelas', inTransaction);
@@ -1282,59 +1312,177 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
 
     // Fase 2: índices (necessários antes das FKs, que exigem restrições de
     // unicidade nas tabelas referenciadas).
-    logger.info('[Fase 2/4] Índices');
-    for (const structure of structures) {
-      currentTable = structure.table.name;
-      for (const index of structure.indexes) {
-        currentStep = `índice "${index.name}" da tabela "${currentTable}"`;
-        await dest.query(toCreateIndexIfNotExists(index.definition));
-        logger.info(`  → Índice "${index.name}" aplicado em "${currentTable}"`);
-      }
+    const indexStructures = structures.filter((s) => s.indexes.length > 0);
+    logger.info(
+      `[Fase 2/4] Índices em ${indexStructures.length} tabela(s) — ${concurrency} sessões simultâneas`
+    );
+    const phase2 = await runWithSessions(indexStructures, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: true,
+      handler: async (structure, client) => {
+        const tableName = structure.table.name;
+        await runInTransaction(client, async () => {
+          for (const index of structure.indexes) {
+            await client.query(toCreateIndexIfNotExists(index.definition));
+            logger.info(`  → Índice "${index.name}" aplicado em "${tableName}"`);
+          }
+        });
+      },
+    });
+    const phase2Failure = phase2.find((r) => !r.ok);
+    if (phase2Failure) {
+      currentTable = indexStructures[phase2Failure.index].table.name;
+      currentStep = `índices da tabela "${currentTable}"`;
+      throw new Error(toMessage(phase2Failure.error));
     }
 
     // Efetivar índices como checkpoint
     await commitCheckpoint(dest, 'Índices (Fase 2/4)', inTransaction);
 
     // Fase 3: chaves estrangeiras (depois que todas as tabelas referenciadas e
-    // seus índices únicos existem)
-    logger.info('[Fase 3/4] Chaves estrangeiras');
-    for (const structure of structures) {
-      currentTable = structure.table.name;
-      const existingConstraints = await getExistingConstraintNames(dest, currentTable);
-      for (const con of structure.constraints) {
-        if (con.type !== 'f') continue;
-        if (existingConstraints.has(con.name)) continue;
-        currentStep = `chave estrangeira "${con.name}" da tabela "${currentTable}"`;
-        await addConstraint(dest, currentTable, con);
-        logger.info(`  → Chave estrangeira "${con.name}" aplicada em "${currentTable}"`);
-      }
+    // seus índices únicos existem). Quando já existem dados que violam a FK
+    // (ex.: dicionário sincronizado antes), a constraint é criada como NOT VALID
+    // para não abortar o processo inteiro.
+    const fkStructures = structures.filter((s) =>
+      s.constraints.some((c) => c.type === 'f')
+    );
+    logger.info(
+      `[Fase 3/4] Chaves estrangeiras em ${fkStructures.length} tabela(s) — ${concurrency} sessões simultâneas`
+    );
+    const phase3 = await runWithSessions(fkStructures, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: true,
+      handler: async (structure, client) => {
+        const tableName = structure.table.name;
+        await runInTransaction(client, async () => {
+          const existingConstraints = await getExistingConstraintNames(client, tableName);
+          for (const con of structure.constraints) {
+            if (con.type !== 'f') continue;
+            if (existingConstraints.has(con.name)) continue;
+            await client.query('SAVEPOINT sp_fluent_fk');
+            try {
+              await addConstraint(client, tableName, con);
+              await client.query('RELEASE SAVEPOINT sp_fluent_fk');
+              logger.info(`  → Chave estrangeira "${con.name}" aplicada em "${tableName}"`);
+            } catch (error) {
+              await client.query('ROLLBACK TO SAVEPOINT sp_fluent_fk');
+              const code = (error as { code?: string }).code;
+              if (code === '23503') {
+                await client.query(
+                  `ALTER TABLE ${qualified(tableName)} ADD CONSTRAINT ${quoteIdent(con.name)} ${con.definition} NOT VALID`
+                );
+                await client.query('RELEASE SAVEPOINT sp_fluent_fk');
+                logger.warn(
+                  `  → Chave estrangeira "${con.name}" aplicada em "${tableName}" como NOT VALID (dados existentes violam a FK)`
+                );
+              } else {
+                await client.query('RELEASE SAVEPOINT sp_fluent_fk');
+                throw error;
+              }
+            }
+          }
+        });
+      },
+    });
+    const phase3Failure = phase3.find((r) => !r.ok);
+    if (phase3Failure) {
+      currentTable = fkStructures[phase3Failure.index].table.name;
+      currentStep = `chave estrangeira da tabela "${currentTable}"`;
+      throw new Error(toMessage(phase3Failure.error));
     }
     await commitCheckpoint(dest, 'Chaves estrangeiras (Fase 3/4)', inTransaction);
 
-    // Fase 4: triggers (e funções de trigger)
-    logger.info('[Fase 4/4] Triggers');
+    // Fase 4: triggers (e funções de trigger) — executada em paralelo.
+    const triggerStructures = structures.filter((s) => s.triggers.length > 0);
+    const uniqueFunctions = new Map<string, { trigger: SourceTrigger; tableName: string }>();
     for (const structure of structures) {
-      currentTable = structure.table.name;
       for (const trigger of structure.triggers) {
-        if (await triggerExists(dest, currentTable, trigger.name)) {
-          logger.debug(`  → Trigger "${trigger.name}" já existe em "${currentTable}"`);
-          continue;
+        const key = `${trigger.functionSchema ?? 'public'}.${trigger.functionName}`;
+        if (!uniqueFunctions.has(key)) {
+          uniqueFunctions.set(key, { trigger, tableName: structure.table.name });
         }
-        currentStep = `trigger "${trigger.name}" (função "${trigger.functionName ?? '?'}") da tabela "${currentTable}"`;
-        if (isSqlLanguageTrigger(trigger.functionLanguage)) {
-          await dest.query(trigger.functionDefinition);
-        } else {
-          const available = await ensureExternalTriggerFunction(dest, trigger);
-          if (!available) {
-            logger.warn(
-              `Trigger "${trigger.name}" de "${currentTable}" ignorado: função "${trigger.functionSchema}"."${trigger.functionName}" (linguagem ${trigger.functionLanguage}) não está disponível no destino e não pôde ser instalada automaticamente.`
-            );
-            continue;
-          }
-        }
-        await dest.query(trigger.definition);
-        logger.info(`  → Trigger "${trigger.name}" (e função) aplicado em "${currentTable}"`);
       }
+    }
+    const sqlFunctions: Array<{ trigger: SourceTrigger; tableName: string }> = [];
+    const externalFunctions: Array<{ trigger: SourceTrigger; tableName: string }> = [];
+    for (const entry of uniqueFunctions.values()) {
+      if (isSqlLanguageTrigger(entry.trigger.functionLanguage)) sqlFunctions.push(entry);
+      else externalFunctions.push(entry);
+    }
+    logger.info(
+      `[Fase 4/4] Triggers em ${triggerStructures.length} tabela(s), ${uniqueFunctions.size} função(ões) — ${concurrency} sessões simultâneas`
+    );
+    if (sqlFunctions.length > 0) {
+      const fnResults = await runWithSessions(sqlFunctions, {
+        concurrency,
+        createSession: createDestWorkerSession,
+        stopOnError: false,
+        handler: async (entry, client) => {
+          await client.query(entry.trigger.functionDefinition);
+        },
+      });
+      for (const r of fnResults) {
+        if (!r.ok) {
+          const entry = sqlFunctions[r.index];
+          logger.warn(
+            `Função de trigger "${entry.trigger.functionSchema}"."${entry.trigger.functionName}" (tabela "${entry.tableName}") não aplicada: ${toMessage(r.error)}`
+          );
+        }
+      }
+    }
+    for (const entry of externalFunctions) {
+      currentTable = entry.tableName;
+      currentStep = `função de trigger "${entry.trigger.functionName}"`;
+      const available = await ensureExternalTriggerFunction(dest, entry.trigger);
+      if (!available) {
+        logger.warn(
+          `Função de trigger "${entry.trigger.functionSchema}"."${entry.trigger.functionName}" (linguagem ${entry.trigger.functionLanguage}) não está disponível no destino e não pôde ser instalada automaticamente.`
+        );
+      }
+    }
+    const phase4 = await runWithSessions(triggerStructures, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: true,
+      handler: async (structure, client) => {
+        const tableName = structure.table.name;
+        await runInTransaction(client, async () => {
+          for (const trigger of structure.triggers) {
+            if (await triggerExists(client, tableName, trigger.name)) {
+              logger.debug(`  → Trigger "${trigger.name}" já existe em "${tableName}"`);
+              continue;
+            }
+            if (!isSqlLanguageTrigger(trigger.functionLanguage)) {
+              const available = await ensureExternalTriggerFunction(client, trigger);
+              if (!available) {
+                logger.warn(
+                  `Trigger "${trigger.name}" de "${tableName}" ignorado: função "${trigger.functionSchema}"."${trigger.functionName}" (linguagem ${trigger.functionLanguage}) não está disponível no destino.`
+                );
+                continue;
+              }
+            }
+            await client.query('SAVEPOINT sp_fluent_trigger');
+            try {
+              await client.query(trigger.definition);
+              await client.query('RELEASE SAVEPOINT sp_fluent_trigger');
+              logger.info(`  → Trigger "${trigger.name}" aplicado em "${tableName}"`);
+            } catch (error) {
+              await client.query('ROLLBACK TO SAVEPOINT sp_fluent_trigger');
+              logger.warn(
+                `Trigger "${trigger.name}" de "${tableName}" ignorado: ${toMessage(error)}`
+              );
+            }
+          }
+        });
+      },
+    });
+    const phase4Failure = phase4.find((r) => !r.ok);
+    if (phase4Failure) {
+      currentTable = triggerStructures[phase4Failure.index].table.name;
+      currentStep = `triggers da tabela "${currentTable}"`;
+      throw new Error(toMessage(phase4Failure.error));
     }
 
     // Efetivar triggers como checkpoint
@@ -1346,8 +1494,11 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     // -------------------------------------------------------------------------
     currentTable = null;
     currentStep = 'aplicação de procedures do dicionário';
-    logger.info('[Fase 5/7] Procedures do dicionário (ss036)');
-    const procOutcome = await applyCatalogProcedures(source, dest);
+    logger.info(`[Fase 5/7] Procedures do dicionário (ss036) — ${concurrency} sessões simultâneas`);
+    const procOutcome = await applyCatalogProcedures(source, dest, {
+      concurrency,
+      createSession: createDestWorkerSession,
+    });
     logger.info(
       `[Fase 5/7] Procedures: ${procOutcome.applied} aplicada(s), ${procOutcome.skipped} já existente(s), ` +
         `${procOutcome.failed} falha(s)`
@@ -1359,8 +1510,11 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     // Fase 6: views do catálogo (ss009: status=0, view=1, viewtype 0/1)
     // -------------------------------------------------------------------------
     currentStep = 'criação de views do catálogo';
-    logger.info('[Fase 6/7] Views do catálogo (ss009)');
-    const viewsOutcome = await applyCatalogViews(source, dest);
+    logger.info(`[Fase 6/7] Views do catálogo (ss009) — ${concurrency} sessões simultâneas`);
+    const viewsOutcome = await applyCatalogViews(source, dest, {
+      concurrency,
+      createSession: createDestWorkerSession,
+    });
     logger.info(
       `[Fase 6/7] Views: ${viewsOutcome.created} criada(s), ${viewsOutcome.skipped} ignorada(s)`
     );
