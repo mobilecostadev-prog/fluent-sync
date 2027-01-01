@@ -3333,7 +3333,6 @@ export interface DropDictionaryResult {
  * simultâneas, configurável por FLUENT_SYNC_CONCURRENCY).
  */
 export async function directDropDictionaryObjects(
-  source: Client,
   dest: Client
 ): Promise<DropDictionaryResult> {
   const result: DropDictionaryResult = {
@@ -3351,94 +3350,68 @@ export async function directDropDictionaryObjects(
 
   // ------------------------------------------------------------------
   // 1. Coletar nomes físicos de todos os objetos de sistema no catálogo
-  //    destino (pg_*), confirmados pelo dicionário (ss*) na origem.
+  //    destino (pg_*), baseado unicamente no que existe no destino.
   // ------------------------------------------------------------------
 
-  // Ler ss009 da origem para saber quais tabelas/views são de sistema
-  const ss009Rows = await source.query(
-    `SELECT codtable,
-              COALESCE("view", 0)::int AS view,
-              table_sys,
-              export
-         FROM public.ss009
-        WHERE status = 0
-          AND codtable IS NOT NULL`
+  // ------------------------------------------------------------------
+  // 1a. Remover procedures / funções de trigger do destino (pg_proc)
+  // ------------------------------------------------------------------
+  const procRows = await dest.query(
+    `SELECT p.proname AS name
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = $1
+        AND p.prokind = 'f'
+        AND p.proname NOT LIKE $$_$$ ESCAPE $$$$
+      ORDER BY p.proname`,
+    [TARGET_SCHEMA]
   );
-  const dictRows = (ss009Rows.rows as Array<{
-    codtable: string;
-    view: number;
-    table_sys: number;
-    export: number;
-  }>);
-
-  // Resolver nomes físicos das tabelas/views de sistema
-  const allDestTables = await readSourceTables(dest);
-  const flaggedForTables = dictRows
-    .filter((r) => r.view === 0 && (r.table_sys === 1 || r.export === 1))
-    .map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }));
-  const { resolved: sysTablesResolved } = await resolveFlaggedTables(
-    allDestTables,
-    flaggedForTables
-  );
-  const systemTableNames = new Set(sysTablesResolved.map((r) => r.table));
-
-  // Views de sistema (view=1) - todas as views de ss009
-  const flaggedForViews = dictRows
-    .filter((r) => r.view === 1)
-    .map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 1 }));
-  const { resolved: sysViewsResolved } = await resolveFlaggedTables(
-    allDestTables,
-    flaggedForViews
-  );
-  const systemViewNames = new Set(sysViewsResolved.map((r) => r.table));
-
-  // Ler ss036 (procedures/triggers) da origem
-  const ss036Rows = await source.query(
-    `SELECT rotina AS name
-       FROM public.ss036
-      WHERE status = 1
-        AND rotina IS NOT NULL
-      ORDER BY rotina`
-  );
-  const dictProcedures = (ss036Rows.rows as Array<{ name: string }>).map(
+  const dictProcedures = (procRows.rows as Array<{ name: string }>).map(
     (r) => String(r.name)
   );
 
-  // Ler ss013 (índices) da origem
-  const ss013Rows = await source.query(
-    `SELECT c.index_ AS name, c.codtable AS table_name
-       FROM public.ss013 c
-      WHERE c.mostrar = 1
-        AND c.codtable IS NOT NULL
-      ORDER BY c.index_`
+  // Ler índices do destino (pg_index)
+  const idxRows = await dest.query(
+    `SELECT i.relname AS name, t.relname AS table_name
+       FROM pg_index ix
+       JOIN pg_class i ON i.oid = ix.indexrelid
+       JOIN pg_class t ON t.oid = ix.indrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = $1
+      ORDER BY i.relname`,
+    [TARGET_SCHEMA]
   );
-  const dictIndexes = (ss013Rows.rows as Array<{
+  const dictIndexes = (idxRows.rows as Array<{
     name: string;
     table_name: string | null;
   }>).map((r) => ({ name: String(r.name), tableName: String(r.table_name ?? '') }));
 
-  // Ler ss032 (constraints) da origem
-  const ss032Rows = await source.query(
-    `SELECT c.constname AS name, c.codtable AS table_name
-       FROM public.ss032 c
-      WHERE c.status = 1
-        AND c.constname IS NOT NULL
-      ORDER BY c.constname`
+  // Ler constraints do destino (pg_constraint)
+  const conRows = await dest.query(
+    `SELECT con.conname AS name, child.relname AS table_name
+       FROM pg_constraint con
+       JOIN pg_class child ON child.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = child.relnamespace
+      WHERE n.nspname = $1
+      ORDER BY con.conname`,
+    [TARGET_SCHEMA]
   );
-  const dictConstraints = (ss032Rows.rows as Array<{
+  const dictConstraints = (conRows.rows as Array<{
     name: string;
     table_name: string | null;
   }>).map((r) => ({ name: String(r.name), tableName: String(r.table_name ?? '') }));
 
-  // Ler ss014 (sequências) da origem
-  const ss014Rows = await source.query(
-    `SELECT s.nome_sequence AS name
-       FROM public.ss014 s
-      WHERE s.status = 0
-        AND s.nome_sequence IS NOT NULL
-      ORDER BY s.nome_sequence`
+  // Ler sequências do destino (pg_class relkind='S')
+  const seqRows = await dest.query(
+    `SELECT c.relname AS name
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind = 'S'
+      ORDER BY c.relname`,
+    [TARGET_SCHEMA]
   );
-  const dictSequences = (ss014Rows.rows as Array<{ name: string }>).map(
+  const dictSequences = (seqRows.rows as Array<{ name: string }>).map(
     (r) => String(r.name)
   );
 
@@ -3504,22 +3477,25 @@ export async function directDropDictionaryObjects(
   }
 
   // ------------------------------------------------------------------
-  // 1b. Remover views de sistema (ss009 view=1)
+  // 1b. Remover views do destino (pg_class relkind IN ('v','m'))
   // ------------------------------------------------------------------
   const destViews = await dest.query(
     `SELECT c.relname AS view_name, c.relkind AS relkind
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = $1
-        AND c.relkind IN ('v', 'm')`,
+        AND c.relkind IN ('v', 'm')
+      ORDER BY c.relname`,
     [TARGET_SCHEMA]
   );
-  const systemViewNamesInDest = (destViews.rows as Array<{ view_name: string; relkind: string }>).filter(
-    (v) => systemViewNames.has(v.view_name)
+  const systemViewNames = new Set(
+    (destViews.rows as Array<{ view_name: string; relkind: string }>).map(
+      (v) => v.view_name
+    )
   );
 
-  if (systemViewNamesInDest.length > 0) {
-    let viewsRemaining = systemViewNamesInDest.map((v) => v.view_name);
+  if (systemViewNames.size > 0) {
+    let viewsRemaining = Array.from(systemViewNames);
     while (viewsRemaining.length > 0) {
       const viewItems = [...viewsRemaining];
       const viewRun = await runWithSessions(viewItems, {
@@ -3597,17 +3573,14 @@ export async function directDropDictionaryObjects(
   }
 
   // ------------------------------------------------------------------
-  // 2. Coletar OIDs das tabelas de sistema existentes no destino
+  // 2. Coletar OIDs de todas as tabelas existentes no destino
   // ------------------------------------------------------------------
-  const orderedTables = Array.from(systemTableNames).sort().filter((t) =>
-    allDestTables.some((dt) => dt.name === t)
-  );
-  const targetOids: number[] = [];
-  const tableOids = new Map<string, number>();
-  for (const t of orderedTables) {
-    const row = allDestTables.find((dt) => dt.name === t);
-    // readSourceTables não retorna oid, então consultamos pg_class diretamente
-  }
+  const allDestTables = await readSourceTables(dest);
+  const orderedTables = allDestTables
+    .map((t) => t.name)
+    .sort()
+    .filter((t) => t);
+
   const tableOidRows = await dest.query(
     `SELECT c.relname, c.oid
        FROM pg_class c
@@ -3617,13 +3590,15 @@ export async function directDropDictionaryObjects(
         AND c.relname = ANY($2::text[])`,
     [TARGET_SCHEMA, orderedTables]
   );
+  const tableOids = new Map<string, number>();
+  const targetOids: number[] = [];
   for (const row of tableOidRows.rows as Array<Record<string, unknown>>) {
     tableOids.set(String(row['relname']), Number(row['oid']));
     targetOids.push(Number(row['oid']));
   }
 
   // ------------------------------------------------------------------
-  // 3. Remover índices de sistema (ss013) - antes das tabelas
+  // 3. Remover índices do destino (pg_index) - antes das tabelas
   // ------------------------------------------------------------------
   const indexesToDrop: Array<{ name: string; tableName: string }> = [];
   if (targetOids.length > 0) {
@@ -3642,19 +3617,19 @@ export async function directDropDictionaryObjects(
       indexesToDrop.push({ name: row.index_name, tableName: row.table_name });
     }
   } else {
-    // Sem tabelas alvo: remover índices de ss013 que existam no catálogo
-    for (const idx of dictIndexes) {
-      const exists = await dest.query(
-        `SELECT 1 FROM pg_class i
-           JOIN pg_namespace n ON n.oid = i.relnamespace
-          WHERE n.nspname = $1
-            AND i.relname = $2
-            AND i.relkind = 'i'`,
-        [TARGET_SCHEMA, idx.name]
-      );
-      if (exists.rows.length > 0) {
-        indexesToDrop.push({ name: idx.name, tableName: idx.tableName });
-      }
+    // Sem tabelas: remover índices avulsos do catálogo
+    const orphanIdxRows = await dest.query(
+      `SELECT i.relname AS index_name, t.relname AS table_name
+         FROM pg_index ix
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_class t ON t.oid = ix.indrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = $1
+        ORDER BY i.relname`,
+      [TARGET_SCHEMA]
+    );
+    for (const row of orphanIdxRows.rows as Array<{ index_name: string; table_name: string }>) {
+      indexesToDrop.push({ name: row.index_name, tableName: row.table_name });
     }
   }
 
@@ -3706,7 +3681,7 @@ export async function directDropDictionaryObjects(
   }
 
   // ------------------------------------------------------------------
-  // 4. Remover constraints FK que referenciam tabelas de sistema
+  // 4. Remover constraints FK do destino (pg_constraint)
   // ------------------------------------------------------------------
   if (targetOids.length > 0) {
     const fkRows = await dest.query(
@@ -3786,11 +3761,11 @@ export async function directDropDictionaryObjects(
   }
 
   // ------------------------------------------------------------------
-  // 5. Remover tabelas de sistema (ss009 view=0)
+  // 5. Remover tabelas do destino (pg_class relkind IN ('r','p'))
   // ------------------------------------------------------------------
   if (orderedTables.length > 0) {
     logger.info(
-      `Drop dicionário: removendo ${orderedTables.length} tabela(s) de sistema — ${concurrency} sessão(ões) simultânea(s).`
+      `Drop dicionário: removendo ${orderedTables.length} tabela(s) — ${concurrency} sessão(ões) simultânea(s).`
     );
     const tableRun = await runWithSessions(orderedTables, {
       concurrency,
@@ -3931,7 +3906,7 @@ export async function directDropDictionaryObjects(
   }
 
   // ------------------------------------------------------------------
-  // 6. Remover sequências órfãs (ss014) que não sejam OWNED BY tabela
+  // 6. Remover sequências do destino (pg_class relkind = 'S')
   // ------------------------------------------------------------------
   if (dictSequences.length > 0) {
     const seqNames = dictSequences;

@@ -255,15 +255,14 @@ async function main() {
 
     case 'drop:dictionary:supabase': {
       logger.info('Remoção: removendo TODOS os objetos de sistema do dicionário (procedures, views, índices, constraints, tabelas, sequências)');
-      if (!process.env.SUPABASE_SOURCE_URL || !process.env.SUPABASE_DEST_URL) {
-        logger.error('É necessário configurar as variáveis SUPABASE_SOURCE_URL e SUPABASE_DEST_URL no .env.');
+      if (!process.env.SUPABASE_DEST_URL) {
+        logger.error('É necessário configurar a variável SUPABASE_DEST_URL no .env.');
         process.exitCode = 1;
         break;
       }
       const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
-      const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
-      await Promise.all([source.connect(), dest.connect()]);
-      const dropResult = await directDropDictionaryObjects(source, dest);
+      await dest.connect();
+      const dropResult = await directDropDictionaryObjects(dest);
       if (dropResult.success) {
         logger.success(`Remoção de objetos de sistema do dicionário concluída: ${dropResult.message}`);
         logger.info(`Procedures removidas: ${dropResult.droppedProcedures.length}, Views removidas: ${dropResult.droppedViews.length}, Índices removidos: ${dropResult.droppedIndexes.length}, Constraints removidas: ${dropResult.droppedConstraints.length}, Tabelas removidas: ${dropResult.droppedTables.length}, Sequências removidas: ${dropResult.droppedSequences.length}`);
@@ -271,7 +270,6 @@ async function main() {
         logger.error(`❌ Falha ao remover objetos de sistema do dicionário: ${dropResult.error ?? 'sem erro detalhado'}`);
         process.exitCode = 1;
       }
-      try { await source.end(); } catch { /* ignore */ }
       try { await dest.end(); } catch { /* ignore */ }
       break;
     }
