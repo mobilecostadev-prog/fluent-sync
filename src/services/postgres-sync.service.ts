@@ -2548,11 +2548,14 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
 }
 
 /**
- * Remove de forma segura (dentro de uma transação) todas as tabelas, views e objetos de sequência
- * do banco destino cujos nomes foram sinalizados em ss009.table_sys = 1 ou ss009.export = 1.
+ * Remove todas as tabelas, views e objetos de sequência do banco destino cujos
+ * nomes foram sinalizados em ss009.table_sys = 1 ou ss009.export = 1.
  *
- * Cada objeto é removido com lógica de dependência para evitar erros de "não pode ser removido
- * porque outros objetos dependem dele".
+ * Cada objeto é removido com lógica de dependência para evitar erros de "não pode
+ * ser removido porque outros objetos dependem dele".
+ *
+ * A remoção usa um pool de sessões independentes (padrão: 10 simultâneas,
+ * configurável por FLUENT_SYNC_CONCURRENCY) nas fases de views, FKs e tabelas.
  *
  * Ordem: views dependentes → FK constraints → tabelas (sequências OWNED BY são
  * removidas automaticamente junto com suas tabelas).
@@ -2569,6 +2572,7 @@ export async function directDropSystemObjects(
     droppedConstraints: [],
     results: [],
   };
+  const concurrency = getSyncConcurrency();
 
   // ------------------------------------------------------------------
   // 1. Coletar tabelas sinalizadas em ss009 (table_sys=1 ou export=1, view=0)
@@ -2628,208 +2632,241 @@ export async function directDropSystemObjects(
     }
   }
 
-  // Dropar views em ordem dependente (views que são referenciadas por outras views primeiro)
+  // Dropar views em passadas paralelas: views que dependem de outras views
+  // falham na primeira passada e são tentadas novamente nas seguintes.
   let viewsRemaining = [...viewNamesToDrop];
   while (viewsRemaining.length > 0) {
-    const droppedThisPass: string[] = [];
-    for (const viewName of viewsRemaining) {
-      const viewDefResult = await dest.query(
-        `SELECT pg_get_viewdef(c.oid) AS def, c.relkind AS relkind
-           FROM pg_class c
-           JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE c.relname = $1 AND n.nspname = $2`,
-        [viewName, TARGET_SCHEMA]
-      );
-      const viewRow = viewDefResult.rows?.[0] as Record<string, unknown> | undefined;
-      if (!viewRow) continue;
-      const viewDef = String(viewRow['def']);
-      const relkind = String(viewRow['relkind']);
-
-      if (tablesToDrop.some((t) => viewDef.includes(t))) {
-        try {
-          if (relkind === 'm') {
-            await dest.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
-          } else {
-            await dest.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
-          }
-          result.droppedViews.push(viewName);
-          logger.info(`  View removida "${viewName}".`);
-          droppedThisPass.push(viewName);
-        } catch (error) {
-          logger.warn(`  Falha ao remover view "${viewName}": ${toMessage(error)}`);
-        }
-      }
-    }
-    if (droppedThisPass.length > 0) {
-      viewsRemaining = viewsRemaining.filter((v) => !droppedThisPass.includes(v));
-    } else {
-      viewsRemaining = []; // evitar loop infinito
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // ------------------------------------------------------------------
-  // 3. Coletar FKs entre as tabelas a serem removidas para ordenação topológica
-  // ------------------------------------------------------------------
-  const tableOids = new Map<string, number>();
-  for (const tableName of tablesToDrop) {
-    const oidResult = await dest.query(
-      `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
-      [tableName, TARGET_SCHEMA]
-    );
-    const oid = oidResult.rows?.[0]?.oid;
-    if (oid) tableOids.set(tableName, oid);
-  }
-
-  // child -> parent (filha depende do pai; filha deve ser removida antes)
-  const fkEdges = new Map<string, Set<string>>();
-  for (const [childName, childOid] of tableOids) {
-    fkEdges.set(childName, new Set());
-  }
-  for (const [parentName, parentOid] of tableOids) {
-    const fkResult = await dest.query(
-      `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
-      [parentOid]
-    );
-    for (const fk of fkResult.rows as Array<Record<string, unknown>>) {
-      const childOid = Number(fk['conrelid']);
-      const childName = [...tableOids.entries()].find(([, o]) => o === childOid)?.[0];
-      if (childName) {
-        fkEdges.get(childName)!.add(parentName);
-      }
-    }
-  }
-
-  // Ordenação topológica (Kahn): filhas antes dos pais
-  const orderedTables: string[] = [];
-  const remaining = new Set(tablesToDrop);
-  const inDegree = new Map<string, number>();
-  for (const t of tablesToDrop) {
-    inDegree.set(t, (fkEdges.get(t)?.size ?? 0));
-  }
-  let queue = tablesToDrop.filter((t) => (inDegree.get(t) ?? 0) === 0).sort();
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    orderedTables.push(current);
-    remaining.delete(current);
-    for (const [child, parents] of fkEdges) {
-      if (parents.has(current)) {
-        parents.delete(current);
-        const deg = (inDegree.get(child) ?? 0) - 1;
-        inDegree.set(child, deg);
-        if (deg === 0) queue.push(child);
-      }
-    }
-    queue.sort();
-  }
-  // Tabelas com dependências cíclicas ou fora do conjunto: adicionar ao final
-  orderedTables.push(...Array.from(remaining).sort());
-
-  logger.info(`Drop sistema: ${orderedTables.length} tabela(s) em ordem de remoção.`);
-
-  // ------------------------------------------------------------------
-  // 4. Para cada tabela: remover dependências primeiro, depois a tabela
-  // ------------------------------------------------------------------
-  const failedTables: string[] = [];
-  for (const tableName of orderedTables) {
-    const tableOidResult = await dest.query(
-      `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
-      [tableName, TARGET_SCHEMA]
-    );
-    const tableOid = tableOidResult.rows?.[0]?.oid;
-    if (!tableOid) {
-      logger.debug(`  Tabela "${tableName}" já não existe no destino; ignorada.`);
-      continue;
-    }
-
-    // 4a. FK constraints que referenciam esta tabela (confrelid = tableOid)
-    const fkResult = await dest.query(
-      `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
-      [tableOid]
-    );
-    for (const fk of fkResult.rows as Array<Record<string, unknown>>) {
-      const conName = String(fk['conname']);
-      const childOid = Number(fk['conrelid']);
-      const childResult = await dest.query(
-        `SELECT nspname || '.' || relname FROM pg_class c
-         JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE c.oid = $1`,
-        [childOid]
-      );
-      const childTableRow = childResult.rows?.[0] as Record<string, unknown> | undefined;
-      const childTableFull =
-        childTableRow
-          ? String(
-              childTableRow.nspname ||
-                childTableRow.relname ||
-                childTableRow['?column?'] ||
-                ''
-            )
-          : '';
-      if (!childTableFull) continue;
-      // childTableFull já vem no formato "public.tablename"; usar apenas o nome da tabela
-      // para evitar "public.public.tablename" ao chamar qualified().
-      const childTable = childTableFull.split('.').pop() ?? childTableFull;
-      try {
-        await dest.query(`ALTER TABLE ${qualified(childTable)} DROP CONSTRAINT ${conName}`);
-        result.droppedConstraints.push(`${childTable}.${conName}`);
-        logger.info(`  Constraint FK removida "${conName}" em "${childTable}".`);
-      } catch (error) {
-        logger.warn(`  Falha ao remover constraint FK "${conName}": ${toMessage(error)}`);
-      }
-    }
-
-    // 4b. Sequências propriedade de colunas desta tabela (pg_depend deptype='a', refobjid=this).
-    // Elas NÃO devem ser removidas antes da tabela: o default da coluna (nextval) depende
-    // da sequência e o PostgreSQL bloqueia o DROP SEQUENCE enquanto a tabela existir.
-    // Ao remover a tabela, as sequências OWNED BY são eliminadas automaticamente.
-    const seqResult = await dest.query(
-      `SELECT s.relname AS seqname
-         FROM pg_depend d
-         JOIN pg_class s ON s.oid = d.objid
-        WHERE d.refobjid = $1
-          AND d.deptype = 'a'
-          AND s.relkind = 'S'`,
-      [tableOid]
-    );
-    const ownedSequences = (seqResult.rows as Array<Record<string, unknown>>).map((seq) =>
-      String(seq['seqname'])
-    );
-
-    // 4c. Remover a tabela em si (remove automaticamente suas sequências OWNED BY)
-    try {
-      await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
-      result.droppedTables.push(tableName);
-      logger.info(`  Tabela removida "${tableName}".`);
-
-      for (const seqName of ownedSequences) {
-        const seqStillExists = await dest.query(
-          `SELECT 1
+    const viewItems = [...viewsRemaining];
+    const viewRun = await runWithSessions(viewItems, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (viewName, client) => {
+        const viewResult = await client.query(
+          `SELECT c.relkind
              FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = $1
-              AND c.relname = $2
-              AND c.relkind = 'S'`,
-          [TARGET_SCHEMA, seqName]
+            WHERE c.relname = $1
+              AND n.nspname = $2
+              AND c.relkind IN ('v', 'm')`,
+          [viewName, TARGET_SCHEMA]
         );
-        if (seqStillExists.rows.length === 0) {
-          result.droppedTables.push(seqName);
-          logger.info(
-            `  Sequência removida "${seqName}" (removida automaticamente com a tabela "${tableName}").`
+        if (viewResult.rows.length === 0) {
+          return { outcome: 'gone' as const };
+        }
+        const relkind = String(viewResult.rows[0]['relkind']);
+        if (relkind === 'm') {
+          await client.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
+        } else {
+          await client.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
+        }
+        return { outcome: 'dropped' as const };
+      },
+    });
+
+    const resolvedThisPass = new Set<string>();
+    for (const r of viewRun) {
+      const viewName = viewItems[r.index];
+      if (r.ok) {
+        resolvedThisPass.add(viewName);
+        if (r.value?.outcome === 'dropped') {
+          result.droppedViews.push(viewName);
+          logger.info(`  View removida "${viewName}".`);
+        }
+      } else {
+        logger.debug(`  View "${viewName}" adiada: ${toMessage(r.error)}`);
+      }
+    }
+    if (resolvedThisPass.size === 0) {
+      for (const viewName of viewsRemaining) {
+        logger.warn(`  Falha ao remover view "${viewName}" (dependência não satisfeita ou erro de SQL).`);
+      }
+      break;
+    }
+    viewsRemaining = viewsRemaining.filter((v) => !resolvedThisPass.has(v));
+  }
+
+  // ------------------------------------------------------------------
+  // 3. Coletar OIDs das tabelas existentes e sequências OWNED BY
+  // ------------------------------------------------------------------
+  const tableOids = new Map<string, number>();
+  const tableOidRows = await dest.query(
+    `SELECT c.relname, c.oid
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind IN ('r', 'p')
+        AND c.relname = ANY($2::text[])`,
+    [TARGET_SCHEMA, tablesToDrop]
+  );
+  for (const row of tableOidRows.rows as Array<Record<string, unknown>>) {
+    tableOids.set(String(row['relname']), Number(row['oid']));
+  }
+  for (const tableName of tablesToDrop) {
+    if (!tableOids.has(tableName)) {
+      logger.debug(`  Tabela "${tableName}" já não existe no destino; ignorada.`);
+    }
+  }
+
+  const orderedTables = Array.from(tableOids.keys()).sort();
+  const targetOids = Array.from(tableOids.values());
+  const failedTables: string[] = [];
+
+  if (orderedTables.length === 0) {
+    logger.info('Drop sistema: nenhuma tabela sinalizada existe no destino.');
+  } else {
+    logger.info(
+      `Drop sistema: ${orderedTables.length} tabela(s) em remoção — ${concurrency} sessões simultâneas.`
+    );
+
+    // 3a. Sequências propriedade das tabelas (serão removidas com as tabelas)
+    const ownedSequencesByTable = new Map<string, string[]>();
+    const seqRows = await dest.query(
+      `SELECT t.relname AS table_name, s.relname AS seqname
+         FROM pg_depend d
+         JOIN pg_class s ON s.oid = d.objid
+         JOIN pg_class t ON t.oid = d.refobjid
+        WHERE d.refobjid = ANY($1::oid[])
+          AND d.deptype = 'a'
+          AND s.relkind = 'S'`,
+      [targetOids]
+    );
+    for (const row of seqRows.rows as Array<Record<string, unknown>>) {
+      const tableName = String(row['table_name']);
+      const seqName = String(row['seqname']);
+      const list = ownedSequencesByTable.get(tableName) ?? [];
+      list.push(seqName);
+      ownedSequencesByTable.set(tableName, list);
+    }
+
+    // 4. Fase de FKs: remover todas as FKs que referenciam as tabelas alvo,
+    // agrupadas por tabela filha para evitar conflitos entre sessões.
+    const fkRows = await dest.query(
+      `SELECT con.conname,
+              child.relname AS child_table,
+              parent.relname AS parent_table
+         FROM pg_constraint con
+         JOIN pg_class child ON child.oid = con.conrelid
+         JOIN pg_class parent ON parent.oid = con.confrelid
+         JOIN pg_namespace cn ON cn.oid = child.relnamespace
+        WHERE con.contype = 'f'
+          AND con.confrelid = ANY($1::oid[])
+          AND cn.nspname = $2
+        ORDER BY child.relname, con.conname`,
+      [targetOids, TARGET_SCHEMA]
+    );
+    const fksByChild = new Map<string, string[]>();
+    for (const row of fkRows.rows as Array<Record<string, unknown>>) {
+      const childTable = String(row['child_table']);
+      const conName = String(row['conname']);
+      const list = fksByChild.get(childTable) ?? [];
+      list.push(conName);
+      fksByChild.set(childTable, list);
+    }
+
+    if (fksByChild.size > 0) {
+      const fkItems = Array.from(fksByChild.entries()).map(([childTable, constraints]) => ({
+        childTable,
+        constraints,
+      }));
+      logger.info(
+        `Drop sistema: removendo ${fkRows.rows.length} FK(s) em ${fkItems.length} tabela(s) — ${concurrency} sessões simultâneas.`
+      );
+      const fkRun = await runWithSessions(fkItems, {
+        concurrency,
+        createSession: createDestWorkerSession,
+        stopOnError: false,
+        handler: async (item, client) => {
+          const dropped: string[] = [];
+          const failed: Array<{ name: string; error: string }> = [];
+          for (const conName of item.constraints) {
+            try {
+              await client.query(
+                `ALTER TABLE ${qualified(item.childTable)} DROP CONSTRAINT IF EXISTS ${quoteIdent(conName)}`
+              );
+              dropped.push(conName);
+            } catch (error) {
+              failed.push({ name: conName, error: toMessage(error) });
+            }
+          }
+          return { childTable: item.childTable, dropped, failed };
+        },
+      });
+      for (const r of fkRun) {
+        const item = fkItems[r.index];
+        if (!r.ok || !r.value) {
+          logger.warn(
+            `  Falha ao remover constraints FK da tabela "${item.childTable}": ${toMessage(r.error)}`
           );
           continue;
         }
-        try {
-          await dest.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
-          result.droppedTables.push(seqName);
-          logger.info(`  Sequência removida "${seqName}" (pertence a "${tableName}").`);
-        } catch (error) {
-          logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(error)}`);
+        for (const conName of r.value.dropped) {
+          result.droppedConstraints.push(`${item.childTable}.${conName}`);
+          logger.info(`  Constraint FK removida "${conName}" em "${item.childTable}".`);
+        }
+        for (const failure of r.value.failed) {
+          logger.warn(`  Falha ao remover constraint FK "${failure.name}": ${failure.error}`);
         }
       }
-    } catch (error) {
-      logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(error)}`);
-      failedTables.push(tableName);
+    }
+
+    // 5. Fase de tabelas: sem FKs entre as tabelas alvo (removidas acima),
+    // todas podem ser removidas em paralelo; cada DROP TABLE elimina também
+    // suas sequências OWNED BY e constraints próprias.
+    const tableRun = await runWithSessions(orderedTables, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (tableName, client) => {
+        await client.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
+
+        const droppedSequences: string[] = [];
+        const sequenceWarnings: string[] = [];
+        for (const seqName of ownedSequencesByTable.get(tableName) ?? []) {
+          const seqStillExists = await client.query(
+            `SELECT 1
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = $1
+                AND c.relname = $2
+                AND c.relkind = 'S'`,
+            [TARGET_SCHEMA, seqName]
+          );
+          if (seqStillExists.rows.length === 0) {
+            droppedSequences.push(seqName);
+            continue;
+          }
+          try {
+            await client.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
+            droppedSequences.push(seqName);
+          } catch (error) {
+            sequenceWarnings.push(
+              `Falha ao remover sequência "${seqName}": ${toMessage(error)}`
+            );
+          }
+        }
+        return { tableName, droppedSequences, sequenceWarnings };
+      },
+    });
+
+    for (const r of tableRun) {
+      const tableName = orderedTables[r.index];
+      if (!r.ok || !r.value) {
+        logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(r.error)}`);
+        failedTables.push(tableName);
+        continue;
+      }
+      result.droppedTables.push(tableName);
+      logger.info(`  Tabela removida "${tableName}".`);
+      for (const seqName of r.value.droppedSequences) {
+        result.droppedTables.push(seqName);
+        logger.info(
+          `  Sequência removida "${seqName}" (removida automaticamente com a tabela "${tableName}").`
+        );
+      }
+      for (const warning of r.value.sequenceWarnings) {
+        logger.warn(`  ${warning}`);
+      }
     }
   }
 
