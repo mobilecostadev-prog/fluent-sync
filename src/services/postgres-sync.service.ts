@@ -2554,7 +2554,8 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
  * Cada objeto é removido com lógica de dependência para evitar erros de "não pode ser removido
  * porque outros objetos dependem dele".
  *
- * Ordem: views dependentes → FK constraints → sequências → tabelas.
+ * Ordem: views dependentes → FK constraints → tabelas (sequências OWNED BY são
+ * removidas automaticamente junto com suas tabelas).
  */
 export async function directDropSystemObjects(
   source: Client,
@@ -2778,7 +2779,10 @@ export async function directDropSystemObjects(
       }
     }
 
-    // 4b. Sequências propriedade de colunas desta table (pg_depend deptype='a', refobjid=this)
+    // 4b. Sequências propriedade de colunas desta tabela (pg_depend deptype='a', refobjid=this).
+    // Elas NÃO devem ser removidas antes da tabela: o default da coluna (nextval) depende
+    // da sequência e o PostgreSQL bloqueia o DROP SEQUENCE enquanto a tabela existir.
+    // Ao remover a tabela, as sequências OWNED BY são eliminadas automaticamente.
     const seqResult = await dest.query(
       `SELECT s.relname AS seqname
          FROM pg_depend d
@@ -2788,22 +2792,41 @@ export async function directDropSystemObjects(
           AND s.relkind = 'S'`,
       [tableOid]
     );
-    for (const seq of seqResult.rows as Array<Record<string, unknown>>) {
-      const seqName = String(seq['seqname']);
-      try {
-        await dest.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
-        result.droppedTables.push(seqName);
-        logger.info(`  Sequência removida "${seqName}" (pertence a "${tableName}").`);
-      } catch (error) {
-        logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(error)}`);
-      }
-    }
+    const ownedSequences = (seqResult.rows as Array<Record<string, unknown>>).map((seq) =>
+      String(seq['seqname'])
+    );
 
-    // 4c. Remover a tabela em si
+    // 4c. Remover a tabela em si (remove automaticamente suas sequências OWNED BY)
     try {
       await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
       result.droppedTables.push(tableName);
       logger.info(`  Tabela removida "${tableName}".`);
+
+      for (const seqName of ownedSequences) {
+        const seqStillExists = await dest.query(
+          `SELECT 1
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND c.relkind = 'S'`,
+          [TARGET_SCHEMA, seqName]
+        );
+        if (seqStillExists.rows.length === 0) {
+          result.droppedTables.push(seqName);
+          logger.info(
+            `  Sequência removida "${seqName}" (removida automaticamente com a tabela "${tableName}").`
+          );
+          continue;
+        }
+        try {
+          await dest.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
+          result.droppedTables.push(seqName);
+          logger.info(`  Sequência removida "${seqName}" (pertence a "${tableName}").`);
+        } catch (error) {
+          logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(error)}`);
+        }
+      }
     } catch (error) {
       logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(error)}`);
       failedTables.push(tableName);
