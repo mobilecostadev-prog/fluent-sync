@@ -1713,6 +1713,147 @@ async function readFlaggedTables(
 }
 
 /**
+ * Lê do dicionário (ss009 do banco fonte) somente as tabelas de sistema
+ * (table_sys = 1), que devem ser processadas PRIMEIRO no destino.
+ */
+async function readSystemTablesFromDictionary(source: Client): Promise<FlaggedTableRow[]> {
+  const reg = await source.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
+  if (reg.rows[0]?.reg == null) {
+    throw new Error(
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas de sistema (table_sys=1).`
+    );
+  }
+  const { rows } = await source.query(
+    `SELECT codtable AS "codtable",
+            descricao AS "descricao",
+            COALESCE("view", 0)::int AS "view"
+       FROM ${qualified('ss009')}
+      WHERE table_sys = 1
+        AND status = 0
+        AND COALESCE("view", 0) = 0
+      ORDER BY codtable`
+  );
+  return rows as FlaggedTableRow[];
+}
+
+/**
+ * Lê do dicionário (ss009 do banco fonte) somente as tabelas de dados
+ * (export = 1 E table_sys <> 1), que devem ser processadas DEPOIS das
+ * tabelas de sistema.
+ */
+async function readDataOnlyTablesFromDictionary(source: Client): Promise<FlaggedTableRow[]> {
+  const reg = await source.query('SELECT to_regclass($1) AS reg', [qualified('ss009')]);
+  if (reg.rows[0]?.reg == null) {
+    throw new Error(
+      `Tabela "${TARGET_SCHEMA}"."ss009" não encontrada no banco fonte; não é possível identificar as tabelas de dados (export=1).`
+    );
+  }
+  const { rows } = await source.query(
+    `SELECT codtable AS "codtable",
+            descricao AS "descricao",
+            COALESCE("view", 0)::int AS "view"
+       FROM ${qualified('ss009')}
+      WHERE export = 1
+        AND (table_sys IS NULL OR table_sys = 0)
+        AND status = 0
+        AND COALESCE("view", 0) = 0
+      ORDER BY codtable`
+  );
+  return rows as FlaggedTableRow[];
+}
+
+/**
+ * Processa um lote de tabelas pelo pipeline completo: leitura de estrutura
+ * (com expansão de dependências), aplicação no destino, validação e exportação
+ * de dados. Retorno consolidado do estágio.
+ */
+async function processTableStage(
+  tableNames: string[] | undefined,
+  stageName: string
+): Promise<{
+  success: boolean;
+  message: string;
+  error?: string;
+  tablesProcessed: number;
+  results: TableSyncResult[];
+  data: DataExportResult | undefined;
+}> {
+  // Conectar ao destino para leitura de dependências (FKs, sequências, triggers)
+  const destForDeps = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+  await destForDeps.connect();
+
+  try {
+    const snapshot = await readSourceStructures(tableNames, destForDeps);
+    const outcome = await applyStructuresToDest(snapshot);
+    if (!outcome.success) {
+      try { await destForDeps.end(); } catch { /* ignore */ }
+      return {
+        success: false,
+        message: `Estágio "${stageName}": erro na aplicação de estrutura (transação revertida)`,
+        tablesProcessed: snapshot.structures.length,
+        results: outcome.results,
+        data: undefined,
+      };
+    }
+
+    logger.success(
+      `Estágio "${stageName}": ${snapshot.structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) processada(s)`
+    );
+
+    // Validação: verifica se as tabelas esperadas existem no destino
+    const tablesValidated = await validateTablesExistInDestination(snapshot, destForDeps);
+    if (!tablesValidated.success) {
+      try { await destForDeps.end(); } catch { /* ignore */ }
+      return {
+        success: false,
+        message: `Estágio "${stageName}": validação falhou - algumas tabelas não foram encontradas no destino após a aplicação de estrutura`,
+        error: tablesValidated.error,
+        tablesProcessed: snapshot.structures.length,
+        results: outcome.results,
+        data: undefined,
+      };
+    }
+
+    // Exportação de dados
+    const data = await runDataExportForStructures(snapshot, tableNames);
+    logDataPhaseResult(data);
+    if (!data.success) {
+      try { await destForDeps.end(); } catch { /* ignore */ }
+      return {
+        success: false,
+        message: `Estágio "${stageName}": estrutura aplicada com sucesso, mas falhou a exportação de dados`,
+        error: data.error,
+        tablesProcessed: snapshot.structures.length,
+        results: outcome.results,
+        data: undefined,
+      };
+    }
+
+    try { await destForDeps.end(); } catch { /* ignore */ }
+
+    return {
+      success: true,
+      message: `Estágio "${stageName}" concluído com sucesso`,
+      tablesProcessed: snapshot.structures.length,
+      results: outcome.results,
+      data,
+    };
+  } catch (error) {
+    try { await destForDeps.end(); } catch { /* ignore */ }
+    const message = toMessage(error);
+    logger.error(`Erro no estágio "${stageName}": ${message}`);
+    return {
+      success: false,
+      message: `Erro no estágio "${stageName}"`,
+      error: message,
+      tablesProcessed: 0,
+      results: [],
+      data: undefined,
+    };
+  }
+}
+
+/**
  * Lê as tabelas marcadas para exportação de dados (apenas export=1) diretamente do banco
  * destino, a partir das tabelas de dicionário ss* já sincronizadas (Fase Dicionário).
  * Isso evita ler ss009 do banco fonte para determinar quais tabelas físicas exportar.
@@ -2401,101 +2542,175 @@ async function applySchema(
 ): Promise<SyncResult> {
   let destForDeps: Client | null = null;
   try {
-    // Quando não há filtro explícito, identificar tabelas marcadas em ss009
-    // para ler apenas essas tabelas do fonte. A lista completa de tabelas
-    // do banco é lida apenas para comparação/resolução de nomes físicos.
-    let tablesToProcess = tableNames;
-    if (!tableNames || tableNames.length === 0) {
-      logger.info('Lendo ss009 do banco fonte para identificar tabelas marcadas para exportacao');
-      const sourceForFlagged = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
-      await sourceForFlagged.connect();
-      try {
-        const flagged = await readFlaggedTables(sourceForFlagged);
-        const allTables = await readSourceTables(sourceForFlagged);
-        const { resolved } = await resolveFlaggedTables(
-          allTables,
-          flagged.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
-        );
-        tablesToProcess = resolved.map((t) => t.table);
-        logger.info(
-          `${flagged.length} registro(s) em ss009, ${resolved.length} tabela(s) fisica(s) resolvida(s)`
-        );
-      } finally {
-        try { await sourceForFlagged.end(); } catch { /* ignore */ }
+    // Quando há filtro explícito de tabelas, respeita a seleção do usuário
+    // e processa em um único estágio (comportamento anterior).
+    if (tableNames && tableNames.length > 0) {
+      destForDeps = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      await destForDeps.connect();
+
+      const snapshot = await readSourceStructures(tableNames, destForDeps);
+      const outcome = await applyStructuresToDest(snapshot);
+      if (!outcome.success) {
+        try { await destForDeps?.end(); } catch { /* ignore */ }
+        return {
+          success: false,
+          message: 'Erro na sincronização direta banco-a-banco (transação revertida)',
+          error: outcome.error,
+          results: outcome.results,
+        };
       }
-    }
 
-    // Conectar ao destino para leitura de dependências (FKs, sequências, triggers)
-    // que devem ser analisadas no banco destino, não no fonte.
-    destForDeps = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
-    await destForDeps.connect();
+      const tablesValidated = await validateTablesExistInDestination(snapshot, destForDeps);
+      if (!tablesValidated.success) {
+        try { await destForDeps?.end(); } catch { /* ignore */ }
+        return {
+          success: false,
+          message: `${successMessage}: validação falhou - algumas tabelas não foram encontradas no destino após a aplicação de estrutura`,
+          error: tablesValidated.error,
+          tablesProcessed: snapshot.structures.length,
+          results: outcome.results,
+          data: undefined,
+        };
+      }
 
-    const snapshot = await readSourceStructures(tablesToProcess, destForDeps);
-    const outcome = await applyStructuresToDest(snapshot);
-    if (!outcome.success) {
+      const data = await runDataExportForStructures(snapshot, tableNames);
+      logDataPhaseResult(data);
+      if (!data.success) {
+        try { await destForDeps?.end(); } catch { /* ignore */ }
+        return {
+          success: false,
+          message: `${successMessage}: estrutura aplicada com sucesso, mas falhou a exportação de dados`,
+          error: data.error,
+          tablesProcessed: snapshot.structures.length,
+          results: outcome.results,
+          data: undefined,
+        };
+      }
+
       try { await destForDeps?.end(); } catch { /* ignore */ }
+
       return {
-        success: false,
-        message: 'Erro na sincronizacao direta banco-a-banco (transacao revertida)',
-        error: outcome.error,
+        success: true,
+        message: successMessage,
+        tablesProcessed: snapshot.structures.length,
         results: outcome.results,
+        data: undefined,
       };
     }
-    // Confirmacao estrutural: garantimos que a aplicacao de DDL foi confirmada
-    // via CHECKPOINT (COMMIT + BEGIN) antes de prosseguir para a exportacao de dados.
+
+    // ---------------------------------------------------------------
+    // Sem filtro explícito: processamento em DOIS ESTÁGIOS
+    //
+    // Estágio 1: Todas as tabelas com ss009.table_sys = 1 (tabelas de
+    //   sistema) e seus objetos dependentes são executadas inicialmente
+    //   e exportadas para o destino.
+    // Estágio 2: Após a finalização do estágio 1, os demais objetos
+    //   (export = 1, table_sys <> 1) são criados no destino utilizando
+    //   as tabelas de sistema já presentes no destino.
+    // ---------------------------------------------------------------
+
+    const sourceForFlagged = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+    await sourceForFlagged.connect();
+
+    let systemTableNames: string[] = [];
+    let dataOnlyTableNames: string[] = [];
+
+    try {
+      // 1a. Tabelas de sistema (table_sys = 1) — processadas primeiro
+      const systemRows = await readSystemTablesFromDictionary(sourceForFlagged);
+      const allTables = await readSourceTables(sourceForFlagged);
+      const { resolved: systemResolved, unresolved: systemUnresolved } =
+        await resolveFlaggedTables(
+          allTables,
+          systemRows.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
+        );
+      systemTableNames = systemResolved.map((t) => t.table);
+      logger.info(
+        `Estágio 1/2 (sistema): ${systemRows.length} registro(s) com table_sys=1 em ss009, ` +
+          `${systemResolved.length} tabela(s) física(s) resolvida(s), ${systemUnresolved.length} ignorada(s)`
+      );
+
+      // 1b. Tabelas de dados apenas (export = 1, table_sys <> 1) — processadas depois
+      const dataRows = await readDataOnlyTablesFromDictionary(sourceForFlagged);
+      const { resolved: dataResolved, unresolved: dataUnresolved } =
+        await resolveFlaggedTables(
+          allTables,
+          dataRows.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
+        );
+      dataOnlyTableNames = dataResolved.map((t) => t.table);
+      logger.info(
+        `Estágio 2/2 (dados): ${dataRows.length} registro(s) com export=1 (não-sistema) em ss009, ` +
+          `${dataResolved.length} tabela(s) física(s) resolvida(s), ${dataUnresolved.length} ignorada(s)`
+      );
+    } finally {
+      try { await sourceForFlagged.end(); } catch { /* ignore */ }
+    }
+
+    // ---------------------------------------------------------------
+    // ESTÁGIO 1: Tabelas de sistema (table_sys = 1) + dependentes
+    // ---------------------------------------------------------------
+    if (systemTableNames.length > 0) {
+      logger.info(
+        `=== ESTÁGIO 1/2: aplicando ${systemTableNames.length} tabela(s) de sistema (table_sys=1) + dependentes ===`
+      );
+      const stage1 = await processTableStage(systemTableNames, 'tabelas de sistema');
+      if (!stage1.success) {
+        return {
+          success: false,
+          message: `${successMessage}: falha no estágio 1 (tabelas de sistema) - ${stage1.message}`,
+          error: stage1.error,
+          tablesProcessed: stage1.tablesProcessed,
+          results: stage1.results,
+          data: stage1.data,
+        };
+      }
+      logger.success(`=== ESTÁGIO 1/2 concluído: ${stage1.tablesProcessed} tabela(s) de sistema processada(s) ===`);
+    } else {
+      logger.info('=== ESTÁGIO 1/2: nenhuma tabela de sistema (table_sys=1) encontrada; pulando ===');
+    }
+
+    // ---------------------------------------------------------------
+    // ESTÁGIO 2: Tabelas de dados (export=1, não-sistema) usando as
+    // tabelas de sistema já presentes no destino
+    // ---------------------------------------------------------------
+    if (dataOnlyTableNames.length > 0) {
+      logger.info(
+        `=== ESTÁGIO 2/2: aplicando ${dataOnlyTableNames.length} tabela(s) de dados (export=1, não-sistema) ===`
+      );
+      const stage2 = await processTableStage(dataOnlyTableNames, 'tabelas de dados');
+      if (!stage2.success) {
+        return {
+          success: false,
+          message: `${successMessage}: falha no estágio 2 (tabelas de dados) - ${stage2.message}`,
+          error: stage2.error,
+          tablesProcessed: stage2.tablesProcessed,
+          results: stage2.results,
+          data: stage2.data,
+        };
+      }
+      logger.success(`=== ESTÁGIO 2/2 concluído: ${stage2.tablesProcessed} tabela(s) de dados processada(s) ===`);
+    } else {
+      logger.info('=== ESTÁGIO 2/2: nenhuma tabela de dados (export=1, não-sistema) encontrada; pulando ===');
+    }
+
     logger.success(
-      `${successMessage}: ${snapshot.structures.length} tabela(s) e ${snapshot.sequences.length} sequência(s) processada(s)`
+      `${successMessage}: ${systemTableNames.length + dataOnlyTableNames.length} tabela(s) processada(s) em dois estágios`
     );
-
-    // Validacao: verifica se as tabelas esperadas existem no destino apos a aplicacao de estrutura.
-    // Isso evita que a exportacao de dados tente inserir em tabelas que nao foram criadas
-    // ou que tenham definicoes incompatibles.
-    const tablesValidated = await validateTablesExistInDestination(snapshot, destForDeps);
-    if (!tablesValidated.success) {
-      try { await destForDeps?.end(); } catch { /* ignore */ }
-      return {
-        success: false,
-        message: `${successMessage}: validacao de falhou - algumas tabelas nao foram encontradas no destino apos a aplicacao de estrutura`,
-        error: tablesValidated.error,
-        tablesProcessed: snapshot.structures.length,
-        results: outcome.results,
-        data: undefined,
-      };
-    }
-
-    // Apenas apos a confirmacao estrutural e validacao de tabelas, iniciamos a fase de exportacao de dados.
-    // Isso garante que todas as tabelas, colunas, indices e constraints estejam no destino
-    // antes de tentarmos inserir dados, evitando erros de FK, NOT NULL, defaults, etc.
-    const data = await runDataExportForStructures(snapshot, tablesToProcess);
-    logDataPhaseResult(data);
-    if (!data.success) {
-      try { await destForDeps?.end(); } catch { /* ignore */ }
-      return {
-        success: false,
-        message: `${successMessage}: estrutura aplicada com sucesso, mas falhou a exportacao de dados`,
-        error: data.error,
-        tablesProcessed: snapshot.structures.length,
-        results: outcome.results,
-        data: undefined,
-      };
-    }
-
-    try { await destForDeps?.end(); } catch { /* ignore */ }
 
     return {
       success: true,
       message: successMessage,
-      tablesProcessed: snapshot.structures.length,
-      results: outcome.results,
+      tablesProcessed: systemTableNames.length + dataOnlyTableNames.length,
+      results: [],
       data: undefined,
     };
   } catch (error) {
     try { await destForDeps?.end(); } catch { /* ignore */ }
     const message = toMessage(error);
-    logger.error(`Erro na sincronizacao direta banco-a-banco: ${message}`);
+    logger.error(`Erro na sincronização direta banco-a-banco: ${message}`);
     return {
       success: false,
-      message: 'Erro na sincronizacao direta banco-a-banco',
+      message: 'Erro na sincronização direta banco-a-banco',
       error: message,
       results: [],
     };
