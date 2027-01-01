@@ -33,7 +33,11 @@ import {
 import { logger } from './services/logger';
 import { PrismaClient } from '@prisma/client';
 import { Client } from 'pg';
-import { getConnectionConfig } from './services/postgres-sync.service';
+import {
+  getConnectionConfig,
+  reconcileDictionary,
+  printDictionaryReconcile,
+} from './services/postgres-sync.service';
 
 let prismaInstance: PrismaClient | null = null;
 
@@ -247,6 +251,29 @@ async function main() {
       break;
     }
 
+    case 'reconcile:dictionary': {
+      logger.info('De/para: cruzando dicionário (ss*) com catálogo (pg_*) do destino');
+      if (!process.env.SUPABASE_SOURCE_URL || !process.env.SUPABASE_DEST_URL) {
+        logger.error('É necessário configurar as variáveis SUPABASE_SOURCE_URL e SUPABASE_DEST_URL no .env.');
+        process.exitCode = 1;
+        break;
+      }
+      const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+      await Promise.all([source.connect(), dest.connect()]);
+      try {
+        const recon = await reconcileDictionary(source, dest);
+        printDictionaryReconcile(recon);
+        if (!recon.success) {
+          process.exitCode = 1;
+        }
+      } finally {
+        try { await source.end(); } catch { /* ignore */ }
+        try { await dest.end(); } catch { /* ignore */ }
+      }
+      break;
+    }
+
     case 'drop:database': {
       logger.info('Remoção de banco: removendo todos os objetos do banco destino (tables, triggers, procedures, views) com CASCADE');
       if (!process.env.SUPABASE_DEST_URL) {
@@ -391,6 +418,7 @@ async function main() {
       logger.info('  node dist/index.js import:supabase [t1,t2]      - Aplicar estrutura do fonte no destino e exportar dados (filtro opcional de tabelas)');
       logger.info('  node dist/index.js sync:supabase [t1,t2]        - Sincronização completa fonte -> destino (estrutura + dados; filtro opcional; dependências incluídas automaticamente)');
       logger.info('  node dist/index.js drop:system:supabase          - Remove objetos de sistema do destino marcados com ss009.table_sys=1 ou export=1 (views, sequências, tabelas)');
+      logger.info('  node dist/index.js reconcile:dictionary          - De/para: cruza dicionário (ss009/ss012/ss013/ss032/ss036/ss014) com catálogo (pg_tables/columns/index/constraint/trigger/sequence)');
       logger.info('  node dist/index.js drop:database                 - Remove todos os objetos do banco destino (tables, triggers, procedures, views) com CASCADE');
       logger.info('  node dist/index.js export:and:import:supabase   - Alias para sincronização completa');
       logger.info('  node dist/index.js check:supabase               - Validar e testar conexões fonte/destino');

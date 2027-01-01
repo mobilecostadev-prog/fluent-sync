@@ -2622,16 +2622,19 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
 
 /**
  * Remove todas as tabelas, views e objetos de sequência do banco destino cujos
- * nomes foram sinalizados em ss009.table_sys = 1 ou ss009.export = 1.
+ * nomes existem no catálogo do destino (pg_*) E são confirmados como de sistema
+ * na origem (ss009.table_sys = 1 ou ss009.export = 1).
  *
- * Cada objeto é removido com lógica de dependência para evitar erros de "não pode
- * ser removido porque outros objetos dependem dele".
+ * A ordem de remoção segue dependências para evitar erros de "não pode ser
+ * removido porque outros objetos dependem dele":
  *
- * A remoção usa um pool de sessões independentes (padrão: 10 simultâneas,
- * configurável por FLUENT_SYNC_CONCURRENCY) nas fases de views, FKs e tabelas.
+ * 1. Views dependentes (destino)
+ * 2. Constraints FK que referenciam as tabelas alvo (destino)
+ * 3. Tabelas (destino) — sequências OWNED BY são removidas automaticamente
  *
- * Ordem: views dependentes → FK constraints → tabelas (sequências OWNED BY são
- * removidas automaticamente junto com suas tabelas).
+ * Cada objeto é removido em sua própria sessão, com retry para dependências
+ * residuais. A remoção usa um pool de sessões independentes (padrão: 10
+ * simultâneas, configurável por FLUENT_SYNC_CONCURRENCY).
  */
 export async function directDropSystemObjects(
   source: Client,
@@ -2648,7 +2651,31 @@ export async function directDropSystemObjects(
   const concurrency = getSyncConcurrency();
 
   // ------------------------------------------------------------------
-  // 1. Coletar tabelas sinalizadas em ss009 (table_sys=1 ou export=1, view=0)
+  // 1. Coletar tabelas existentes no destino (catálogo pg_*)
+  // ------------------------------------------------------------------
+  const destTables = await dest.query(
+    `SELECT c.relname AS name
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind = 'r'
+        AND NOT c.relispartition
+      ORDER BY c.relname`,
+    [TARGET_SCHEMA]
+  );
+
+  const destTableNames = (destTables.rows as Array<{ name: string }>).map(
+    (r) => r.name
+  );
+
+  if (destTableNames.length === 0) {
+    result.message = 'Nenhuma tabela encontrada no destino.';
+    return result;
+  }
+
+  // ------------------------------------------------------------------
+  // 2. Confirmar com a origem (ss009) quais tabelas são de sistema
+  //    (table_sys=1 ou export=1, view=0)
   // ------------------------------------------------------------------
   const flaggedRows = await source.query(
     `SELECT codtable FROM ${qualified('ss009')}
@@ -2658,27 +2685,32 @@ export async function directDropSystemObjects(
          AND codtable IS NOT NULL`
   );
 
-  if (flaggedRows.rows.length === 0) {
-    result.message = 'Nenhuma tabela marcada com table_sys=1 ou export=1 foi encontrada em ss009.';
-    return result;
-  }
-
-  // Resolve físicos das tabelas da fonte
-  const allTables = await readSourceTables(source);
+  // Resolve nomes físicos das tabelas sinalizadas na origem
+  const allSourceTables = await readSourceTables(source);
   const { resolved } = await resolveFlaggedTables(
-    allTables,
+    allSourceTables,
     flaggedRows.rows.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
   );
 
-  const tablesToDrop: string[] = [];
-  for (const rt of resolved) {
-    tablesToDrop.push(physicalNameByModo(rt.table, 0)); // tables default to modo 0
-  }
+  const systemTableNames = new Set(
+    resolved.map((rt) => physicalNameByModo(rt.table, 0)) // tables default to modo 0
+  );
+
+  // Interseção: tabelas que existem no destino E são confirmadas como sistema na origem
+  const tablesToDrop = destTableNames.filter((t) => systemTableNames.has(t));
 
   // Ordenação heurística: nomes em ordem reversa para tentar dropar tabelas "filhas" primeiro
   tablesToDrop.sort((a, b) => b.localeCompare(a));
 
-  logger.info(`Drop sistema: ${tablesToDrop.length} tabela(s) marcada(s) para remoção.`);
+  if (tablesToDrop.length === 0) {
+    result.message =
+      'Nenhuma tabela de sistema confirmada em ss009 foi encontrada no destino.';
+    return result;
+  }
+
+  logger.info(
+    `Drop sistema: ${tablesToDrop.length} tabela(s) confirmada(s) em ss009 para remoção (de ${destTableNames.length} existente(s) no destino).`
+  );
 
   // ------------------------------------------------------------------
   // 2. Coletar views no destino que referenciam essas tabelas (para dropar primeiro)
@@ -3044,4 +3076,674 @@ export async function directDropSystemObjects(
     droppedConstraints: result.droppedConstraints,
     results: result.results,
   };
+}
+
+// ============================================================================
+// De/para: dicionário (ss*) x catálogo PostgreSQL (pg_*)
+// ============================================================================
+
+/** Uma linha do dicionário (ss*) e sua correspondência no catálogo (pg_*). */
+export interface ObjReconcileEntry {
+  /** Nome/código no dicionário (ex.: ss009.codtable = "A001") */
+  dictName: string;
+  /** Nome físico resolvido no catálogo destino (ex.: "a0010000001") */
+  physicalName: string;
+  /** Existe no dicionário fonte */
+  inDict: boolean;
+  /** Existe no catálogo destino */
+  inCatalog: boolean;
+  /** 'present' | 'missing-in-catalog' | 'orphan-in-catalog' */
+  status: 'present' | 'missing-in-catalog' | 'orphan-in-catalog';
+  /** Observação legível */
+  note: string;
+}
+
+/** Coluna do dicionário (ss012) vs coluna física (pg_attribute/pg_columns). */
+export interface ColumnReconcileEntry extends ObjReconcileEntry {
+  dictType: string | null;
+  catalogType: string | null;
+  dictNullable: boolean | null;
+  catalogNullable: boolean | null;
+  typeMatch: boolean;
+  nullableMatch: boolean;
+}
+
+/** Relatório de uma tabela: ss009 x pg_tables, mais ss012/ss013/ss032/ss036 x pg_*. */
+export interface TableReconcileReport {
+  codtable: string;
+  dictName: string;
+  physicalName: string;
+  inDict: boolean;
+  inCatalog: boolean;
+  commentMatch: boolean;
+  dictComment: string | null;
+  catalogComment: string | null;
+  status: 'present' | 'missing-in-catalog' | 'orphan-in-catalog';
+  note: string;
+  columns: ColumnReconcileEntry[];
+  indexes: ObjReconcileEntry[];
+  constraints: ObjReconcileEntry[];
+  triggers: ObjReconcileEntry[];
+}
+
+/** Resultado completo do de/para dicionário ↔ catálogo. */
+export interface DictionaryReconcileResult {
+  success: boolean;
+  message: string;
+  tables: TableReconcileReport[];
+  sequences: ObjReconcileEntry[];
+  summary: {
+    tablesInDict: number;
+    tablesInCatalog: number;
+    tablesMatched: number;
+    tablesMissingInCatalog: number;
+    tablesOrphanInCatalog: number;
+    columnsInDict: number;
+    columnsInCatalog: number;
+    columnsMatched: number;
+    columnsMissingInCatalog: number;
+    indexesInDict: number;
+    indexesInCatalog: number;
+    indexesMatched: number;
+    constraintsInDict: number;
+    constraintsInCatalog: number;
+    constraintsMatched: number;
+    triggersInDict: number;
+    triggersInCatalog: number;
+    triggersMatched: number;
+    sequencesInDict: number;
+    sequencesInCatalog: number;
+    sequencesMatched: number;
+  };
+}
+
+/**
+ * Faz o de/para (cross-reference) de cada objeto do banco com o dicionário:
+ *
+ *   ss009  x pg_tables     (tabelas)
+ *   ss012  x pg_columns    (colunas)
+ *   ss013  x pg_index      (índices)
+ *   ss032  x pg_constraint (constraints)
+ *   ss036  x pg_trigger    (triggers)
+ *   ss014  x pg_sequence   (sequências)
+ *
+ * O dicionário é lido da ORIGEM (ss*). O catálogo é lido do DESTINO (pg_*).
+ * Os nomes físicos são resolvidos a partir de ss009 (codtable -> nome físico,
+ * modo 0 por padrão), exatamente como em `resolveFlaggedTables`.
+ *
+ * Tabelas órfãs no destino são aquelas com prefixo `ss*` que não aparecem no
+ * dicionário (ss009).
+ */
+export async function reconcileDictionary(
+  source: Client,
+  dest: Client
+): Promise<DictionaryReconcileResult> {
+  const result: DictionaryReconcileResult = {
+    success: true,
+    message: 'De/para dicionário (ss*) x catálogo (pg_*) concluído.',
+    tables: [],
+    sequences: [],
+    summary: {
+      tablesInDict: 0,
+      tablesInCatalog: 0,
+      tablesMatched: 0,
+      tablesMissingInCatalog: 0,
+      tablesOrphanInCatalog: 0,
+      columnsInDict: 0,
+      columnsInCatalog: 0,
+      columnsMatched: 0,
+      columnsMissingInCatalog: 0,
+      indexesInDict: 0,
+      indexesInCatalog: 0,
+      indexesMatched: 0,
+      constraintsInDict: 0,
+      constraintsInCatalog: 0,
+      constraintsMatched: 0,
+      triggersInDict: 0,
+      triggersInCatalog: 0,
+      triggersMatched: 0,
+      sequencesInDict: 0,
+      sequencesInCatalog: 0,
+      sequencesMatched: 0,
+    },
+  };
+
+  // ------------------------------------------------------------------
+  // 1. Ler ss009 da ORIGEM (tabelas do dicionário)
+  // ------------------------------------------------------------------
+  const ss009Rows = await source.query(
+    `SELECT codtable,
+              descript AS comment,
+              table_sys,
+              export,
+              status,
+              COALESCE("view", 0) AS view
+         FROM public.ss009
+        WHERE (table_sys = 1 OR export = 1)
+          AND status = 0
+          AND COALESCE("view", 0) = 0
+          AND codtable IS NOT NULL
+        ORDER BY codtable`
+  );
+  const dictTables = (ss009Rows.rows as Array<{
+    codtable: string;
+    comment: string | null;
+    table_sys: number;
+    export: number;
+    status: number;
+    view: number;
+  }>).map((r) => ({
+    codtable: String(r.codtable ?? ''),
+    comment: r.comment ?? null,
+  }));
+
+  result.summary.tablesInDict = dictTables.length;
+
+  // ------------------------------------------------------------------
+  // 2. Ler catálogo destino: todas as tabelas físicas (pg_tables)
+  // ------------------------------------------------------------------
+  const allDestTables = await readSourceTables(dest);
+  const destTableByName = new Map(allDestTables.map((t) => [t.name, t]));
+
+  // ------------------------------------------------------------------
+  // 3. Resolver nomes físicos: codtable (ss009) -> nome físico (modo 0)
+  // ------------------------------------------------------------------
+  const flaggedRows = dictTables.map((t) => ({
+    codtable: t.codtable,
+    descricao: t.comment,
+    view: 0,
+  }));
+  const { resolved, unresolved } = await resolveFlaggedTables(
+    allDestTables,
+    flaggedRows
+  );
+
+  for (const u of unresolved) {
+    result.tables.push({
+      codtable: u.codtable ?? '',
+      dictName: u.codtable ?? '',
+      physicalName: '',
+      inDict: true,
+      inCatalog: false,
+      commentMatch: false,
+      dictComment: null,
+      catalogComment: null,
+      status: 'missing-in-catalog',
+      columns: [],
+      indexes: [],
+      constraints: [],
+      triggers: [],
+      note: 'Não há tabela física correspondente no catálogo destino.',
+    });
+    result.summary.tablesMissingInCatalog++;
+  }
+
+  // Índice rápido: codtable -> nome físico
+  const codtableToPhysical = new Map(resolved.map((r) => [r.codtable, r.table]));
+
+  // ------------------------------------------------------------------
+  // 4. Tabelas órfãs no destino (prefixo ss* que não estão em ss009)
+  // ------------------------------------------------------------------
+  const dictPhysicalNames = new Set(resolved.map((r) => r.table));
+  for (const t of allDestTables) {
+    if (t.name.startsWith('ss') && !dictPhysicalNames.has(t.name)) {
+      result.tables.push({
+        codtable: '',
+        dictName: '',
+        physicalName: t.name,
+        inDict: false,
+        inCatalog: true,
+        commentMatch: false,
+        dictComment: null,
+        catalogComment: t.comment,
+        status: 'orphan-in-catalog',
+        columns: [],
+        indexes: [],
+        constraints: [],
+        triggers: [],
+        note: 'Tabela física no destino sem registro correspondente em ss009 (órfã).',
+      });
+      result.summary.tablesOrphanInCatalog++;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 5. Para cada tabela resolvida: comparar nível tabela, coluna, índice,
+  //    constraint e trigger (ss* x pg_*)
+  // ------------------------------------------------------------------
+  for (const r of resolved) {
+    const codtable = r.codtable;
+    const physicalName = r.table;
+    const dictRow = dictTables.find((d) => d.codtable === codtable);
+    const destTable = destTableByName.get(physicalName);
+
+    const inCatalog = destTable != null;
+    const commentMatch =
+      inCatalog && (destTable?.comment ?? null) === (dictRow?.comment ?? null);
+
+    result.summary.tablesInCatalog += inCatalog ? 1 : 0;
+    if (inCatalog) result.summary.tablesMatched++;
+    else result.summary.tablesMissingInCatalog++;
+
+    const report: TableReconcileReport = {
+      codtable,
+      dictName: codtable,
+      physicalName,
+      inDict: true,
+      inCatalog,
+      commentMatch,
+      dictComment: dictRow?.comment ?? null,
+      catalogComment: destTable?.comment ?? null,
+      status: inCatalog ? 'present' : 'missing-in-catalog',
+      columns: [],
+      indexes: [],
+      constraints: [],
+      triggers: [],
+      note: inCatalog
+        ? commentMatch
+          ? 'Tabela e comentário conferem com o dicionário.'
+          : 'Tabela existe no catálogo; comentário diverge do dicionário.'
+        : 'Tabela do dicionário não encontrada no catálogo destino.',
+    };
+
+    // ----- 5a. Colunas: ss012 x pg_columns -----
+    const ss012Rows = await source.query(
+      `SELECT c.columnname AS name,
+              CASE WHEN c.primarykey = 1 THEN 'integer' ELSE 'varchar' END AS dataType,
+              CASE WHEN c.allownull = 0 THEN false ELSE true END AS nullable,
+              c.default_ AS defaultExpr
+         FROM public.ss012 c
+        WHERE c.codtable = $1
+          AND c.status = 0
+        ORDER BY c.columnname`,
+      [codtable]
+    );
+    const dictColumns = (ss012Rows.rows as Array<{
+      name: string;
+      dataType: string;
+      nullable: boolean;
+      defaultExpr: string | null;
+    }>).map((c) => ({
+      name: String(c.name),
+      dataType: c.dataType,
+      nullable: c.nullable,
+      defaultExpr: c.defaultExpr ?? null,
+    }));
+    result.summary.columnsInDict += dictColumns.length;
+
+    const catalogColumns = inCatalog
+      ? await readColumns(dest, physicalName)
+      : [];
+    result.summary.columnsInCatalog += catalogColumns.length;
+
+    const dictColByName = new Map(dictColumns.map((c) => [c.name, c]));
+    const catalogColByName = new Map(
+      catalogColumns.map((c) => [c.name, c])
+    );
+
+    const allColNames = new Set([...dictColByName.keys(), ...catalogColByName.keys()]);
+    for (const colName of allColNames) {
+      const d = dictColByName.get(colName);
+      const c = catalogColByName.get(colName);
+      const inDict = !!d;
+      const inCatalogCol = !!c;
+      const typeMatch = inDict && inCatalogCol ? d.dataType === c.dataType : false;
+      const nullableMatch =
+        inDict && inCatalogCol ? d.nullable === c.nullable : false;
+
+      if (inDict && inCatalogCol) result.summary.columnsMatched++;
+      else if (inDict && !inCatalogCol) result.summary.columnsMissingInCatalog++;
+
+      report.columns.push({
+        dictName: colName,
+        physicalName: colName,
+        inDict,
+        inCatalog: inCatalogCol,
+        status: inDict && inCatalogCol ? 'present' : inDict ? 'missing-in-catalog' : 'orphan-in-catalog',
+        dictType: d?.dataType ?? null,
+        catalogType: c?.dataType ?? null,
+        dictNullable: d?.nullable ?? null,
+        catalogNullable: c?.nullable ?? null,
+        typeMatch,
+        nullableMatch,
+        note: (() => {
+          if (!inDict) return 'Coluna física sem correspondente em ss012 (órfã).';
+          if (!inCatalogCol) return 'Coluna do dicionário ausente no catálogo.';
+          if (!typeMatch || !nullableMatch)
+            return 'Coluna confere presença, mas tipo ou nulidade divergem.';
+          return 'Coluna confere com o dicionário.';
+        })(),
+      });
+    }
+    report.columns.sort((a, b) => a.dictName.localeCompare(b.dictName));
+
+    // ----- 5b. Índices: ss013 x pg_index -----
+    const ss013Rows = await source.query(
+      `SELECT c.index_ AS name,
+              c.fields AS column_names,
+              c.descript AS description,
+              CASE WHEN c.tipo = 4 THEN 'UNIQUE' ELSE 'INDEX' END AS kind
+         FROM public.ss013 c
+        WHERE c.codtable = $1
+          AND c.mostrar = 1
+        ORDER BY c.index_`,
+      [codtable]
+    );
+    const dictIndexes = (ss013Rows.rows as Array<{
+      name: string;
+      column_names: string;
+      description: string | null;
+      kind: string;
+    }>).map((i) => ({
+      name: String(i.name),
+      columnNames: String(i.column_names ?? ''),
+      description: i.description ?? null,
+      kind: i.kind,
+    }));
+    result.summary.indexesInDict += dictIndexes.length;
+
+    const catalogIndexes = inCatalog
+      ? await readIndexes(dest, physicalName)
+      : [];
+    result.summary.indexesInCatalog += catalogIndexes.length;
+
+    const dictIdxByName = new Map(dictIndexes.map((i) => [i.name, i]));
+    const catalogIdxByName = new Map(
+      catalogIndexes.map((i) => [i.name, i])
+    );
+    const allIdxNames = new Set([...dictIdxByName.keys(), ...catalogIdxByName.keys()]);
+    for (const idxName of allIdxNames) {
+      const d = dictIdxByName.get(idxName);
+      const c = catalogIdxByName.get(idxName);
+      const inDict = !!d;
+      const inCatalogIdx = !!c;
+      if (inDict && inCatalogIdx) result.summary.indexesMatched++;
+
+      report.indexes.push({
+        dictName: idxName,
+        physicalName: idxName,
+        inDict,
+        inCatalog: inCatalogIdx,
+        status: inDict && inCatalogIdx ? 'present' : inDict ? 'missing-in-catalog' : 'orphan-in-catalog',
+        note: (() => {
+          if (!inDict) return 'Índice físico sem correspondente em ss013 (órfã).';
+          if (!inCatalogIdx) return 'Índice do dicionário ausente no catálogo.';
+          return 'Índice confere com o dicionário.';
+        })(),
+      });
+    }
+    report.indexes.sort((a, b) => a.dictName.localeCompare(b.dictName));
+
+    // ----- 5c. Constraints: ss032 x pg_constraint -----
+    const ss032Rows = await source.query(
+      `SELECT c.constname AS name,
+              CASE WHEN c.tipo = 1 THEN 'FOREIGN KEY'
+                   WHEN c.tipo = 2 THEN 'UNIQUE'
+                   WHEN c.tipo = 3 THEN 'CHECK'
+                   ELSE 'PRIMARY KEY' END AS kind,
+              c.fktable AS referencedTable,
+              c.fields AS fkfields
+         FROM public.ss032 c
+        WHERE c.codtable = $1
+          AND c.status = 1
+        ORDER BY c.constname`,
+      [codtable]
+    );
+    const dictConstraints = (ss032Rows.rows as Array<{
+      name: string;
+      kind: string;
+      referencedTable: string | null;
+      fkfields: string | null;
+    }>).map((c) => ({
+      name: String(c.name),
+      kind: c.kind,
+      referencedTable: c.referencedTable ?? null,
+      fkfields: c.fkfields ?? null,
+    }));
+    result.summary.constraintsInDict += dictConstraints.length;
+
+    const catalogConstraints = inCatalog
+      ? await readConstraints(dest, physicalName)
+      : [];
+    result.summary.constraintsInCatalog += catalogConstraints.length;
+
+    const dictConByName = new Map(dictConstraints.map((c) => [c.name, c]));
+    const catalogConByName = new Map(
+      catalogConstraints.map((c) => [c.name, c])
+    );
+    const allConNames = new Set([...dictConByName.keys(), ...catalogConByName.keys()]);
+    for (const conName of allConNames) {
+      const d = dictConByName.get(conName);
+      const c = catalogConByName.get(conName);
+      const inDict = !!d;
+      const inCatalogCon = !!c;
+      if (inDict && inCatalogCon) result.summary.constraintsMatched++;
+
+      report.constraints.push({
+        dictName: conName,
+        physicalName: conName,
+        inDict,
+        inCatalog: inCatalogCon,
+        status: inDict && inCatalogCon ? 'present' : inDict ? 'missing-in-catalog' : 'orphan-in-catalog',
+        note: (() => {
+          if (!inDict) return 'Constraint física sem correspondente em ss032 (órfã).';
+          if (!inCatalogCon) return 'Constraint do dicionário ausente no catálogo.';
+          return 'Constraint confere com o dicionário.';
+        })(),
+      });
+    }
+    report.constraints.sort((a, b) => a.dictName.localeCompare(b.dictName));
+
+    // ----- 5d. Triggers: ss036 x pg_trigger -----
+    const ss036Rows = await source.query(
+      `SELECT t.rotina AS name,
+              t.descri AS description
+         FROM public.ss036 t
+        WHERE t.codtable = $1
+          AND t.status = 1
+        ORDER BY t.rotina`,
+      [codtable]
+    );
+    const dictTriggers = (ss036Rows.rows as Array<{
+      name: string;
+      description: string | null;
+    }>).map((t) => ({
+      name: String(t.name),
+      description: t.description ?? null,
+    }));
+    result.summary.triggersInDict += dictTriggers.length;
+
+    const catalogTriggers = inCatalog
+      ? await readTriggers(dest, physicalName)
+      : [];
+    result.summary.triggersInCatalog += catalogTriggers.length;
+
+    const dictTrByName = new Map(dictTriggers.map((t) => [t.name, t]));
+    const catalogTrByName = new Map(
+      catalogTriggers.map((t) => [t.name, t])
+    );
+    const allTrNames = new Set([...dictTrByName.keys(), ...catalogTrByName.keys()]);
+    for (const trName of allTrNames) {
+      const d = dictTrByName.get(trName);
+      const c = catalogTrByName.get(trName);
+      const inDict = !!d;
+      const inCatalogTr = !!c;
+      if (inDict && inCatalogTr) result.summary.triggersMatched++;
+
+      report.triggers.push({
+        dictName: trName,
+        physicalName: trName,
+        inDict,
+        inCatalog: inCatalogTr,
+        status: inDict && inCatalogTr ? 'present' : inDict ? 'missing-in-catalog' : 'orphan-in-catalog',
+        note: (() => {
+          if (!inDict) return 'Trigger físico sem correspondente em ss036 (órfã).';
+          if (!inCatalogTr) return 'Trigger do dicionário ausente no catálogo.';
+          return 'Trigger confere com o dicionário.';
+        })(),
+      });
+    }
+    report.triggers.sort((a, b) => a.dictName.localeCompare(b.dictName));
+
+    result.tables.push(report);
+  }
+
+  result.tables.sort((a, b) => a.physicalName.localeCompare(b.physicalName));
+
+  // ------------------------------------------------------------------
+  // 6. Sequências: ss014 x pg_sequence
+  // ------------------------------------------------------------------
+  const ss014Rows = await source.query(
+    `SELECT s.nome_sequence AS name,
+              s.tipo_sequence AS type,
+              s.codtable_ownership AS owned_by_table,
+              s.codcolumn_ownership AS owned_by_column
+         FROM public.ss014 s
+        WHERE s.status = 0
+        ORDER BY s.nome_sequence`
+  );
+  const dictSequences = (ss014Rows.rows as Array<{
+    name: string;
+    type: string | null;
+    owned_by_table: string | null;
+    owned_by_column: string | null;
+  }>).map((s) => ({
+    name: String(s.name),
+    type: s.type ?? null,
+    ownedByTable: s.owned_by_table ?? null,
+    ownedByColumn: s.owned_by_column ?? null,
+  }));
+  result.summary.sequencesInDict = dictSequences.length;
+
+  const catalogSequences = await readSequences(dest);
+  result.summary.sequencesInCatalog = catalogSequences.length;
+
+  const dictSeqByName = new Map(dictSequences.map((s) => [s.name, s]));
+  const catalogSeqByName = new Map(catalogSequences.map((s) => [s.name, s]));
+  const allSeqNames = new Set([...dictSeqByName.keys(), ...catalogSeqByName.keys()]);
+  for (const seqName of allSeqNames) {
+    const d = dictSeqByName.get(seqName);
+    const c = catalogSeqByName.get(seqName);
+    const inDict = !!d;
+    const inCatalogSeq = !!c;
+    if (inDict && inCatalogSeq) result.summary.sequencesMatched++;
+
+    result.sequences.push({
+      dictName: seqName,
+      physicalName: seqName,
+      inDict,
+      inCatalog: inCatalogSeq,
+      status: inDict && inCatalogSeq ? 'present' : inDict ? 'missing-in-catalog' : 'orphan-in-catalog',
+      note: (() => {
+        if (!inDict) return 'Sequência física sem correspondente em ss014 (órfã).';
+        if (!inCatalogSeq) return 'Sequência do dicionário ausente no catálogo.';
+        return 'Sequência confere com o dicionário.';
+      })(),
+    });
+  }
+  result.sequences.sort((a, b) => a.dictName.localeCompare(b.dictName));
+
+  // ------------------------------------------------------------------
+  // 7. Resumo
+  // ------------------------------------------------------------------
+  const nTables = result.tables.length;
+  const nMissing = result.tables.filter((t) => t.status === 'missing-in-catalog').length;
+  const nOrphan = result.tables.filter((t) => t.status === 'orphan-in-catalog').length;
+  const nMatched = nTables - nMissing - nOrphan;
+
+  result.summary.tablesInDict = dictTables.length;
+  result.summary.tablesInCatalog = nMatched + nMissing; // presentes no catálogo (matched + missing não contam como catálogo... )
+  result.summary.tablesMatched = nMatched;
+  result.summary.tablesMissingInCatalog = nMissing;
+  result.summary.tablesOrphanInCatalog = nOrphan;
+
+  const totalIssues =
+    nMissing + nOrphan +
+    result.summary.columnsMissingInCatalog +
+    (result.tables.reduce((acc, t) => acc + t.columns.filter((c) => c.status === 'orphan-in-catalog').length, 0)) +
+    result.summary.indexesInDict - result.summary.indexesMatched +
+    result.summary.constraintsInDict - result.summary.constraintsMatched +
+    result.summary.triggersInDict - result.summary.triggersMatched +
+    result.summary.sequencesInDict - result.summary.sequencesMatched;
+
+  result.message =
+    `De/para dicionário↔catálogo: ${nTables} tabela(s) do dicionário, ${nMatched} conferem, ${nMissing} ausente(s) no catálogo, ${nOrphan} órfã(s) no catálogo; ${totalIssues} divergência(ões) no total.`;
+
+  if (totalIssues > 0) {
+    result.success = false;
+  }
+
+  return result;
+}
+
+/**
+ * Imprime o relatório do de/para dicionário ↔ catálogo de forma legível.
+ */
+export function printDictionaryReconcile(result: DictionaryReconcileResult): void {
+  logger.info(`═══ De/para dicionário (ss*) x catálogo (pg_*) ═══`);
+  logger.info(result.message);
+  logger.info(
+    `Tabelas: ${result.summary.tablesInDict} no dicionário | ` +
+    `${result.summary.tablesMatched} conferem | ` +
+    `${result.summary.tablesMissingInCatalog} ausente(s) no catálogo | ` +
+    `${result.summary.tablesOrphanInCatalog} órfã(s) no catálogo`
+  );
+  logger.info(
+    `Colunas: ${result.summary.columnsInDict} no dicionário | ${result.summary.columnsMatched} conferem | ${result.summary.columnsMissingInCatalog} ausente(s)`
+  );
+  logger.info(
+    `Índices: ${result.summary.indexesInDict} no dicionário | ${result.summary.indexesMatched} conferem`
+  );
+  logger.info(
+    `Constraints: ${result.summary.constraintsInDict} no dicionário | ${result.summary.constraintsMatched} conferem`
+  );
+  logger.info(
+    `Triggers: ${result.summary.triggersInDict} no dicionário | ${result.summary.triggersMatched} conferem`
+  );
+  logger.info(
+    `Sequências: ${result.summary.sequencesInDict} no dicionário | ${result.summary.sequencesMatched} conferem`
+  );
+
+  for (const t of result.tables) {
+    const flag = t.status === 'present' ? '✓' : t.status === 'missing-in-catalog' ? '✗' : '○';
+    logger.info(
+      `  ${flag} ${t.physicalName || t.dictName} (ss009 ${t.codtable}) — ${t.note}`
+    );
+    for (const c of t.columns) {
+      if (c.status !== 'present') {
+        logger.info(
+          `      coluna ${c.dictName}: ${c.status === 'missing-in-catalog' ? '✗ ausente no catálogo' : '○ órfã no catálogo'}`
+        );
+      }
+    }
+    for (const i of t.indexes) {
+      if (i.status !== 'present') {
+        logger.info(
+          `      índice ${i.dictName}: ${i.status === 'missing-in-catalog' ? '✗ ausente no catálogo' : '○ órfã no catálogo'}`
+        );
+      }
+    }
+    for (const c of t.constraints) {
+      if (c.status !== 'present') {
+        logger.info(
+          `      constraint ${c.dictName}: ${c.status === 'missing-in-catalog' ? '✗ ausente no catálogo' : '○ órfã no catálogo'}`
+        );
+      }
+    }
+    for (const tr of t.triggers) {
+      if (tr.status !== 'present') {
+        logger.info(
+          `      trigger ${tr.dictName}: ${tr.status === 'missing-in-catalog' ? '✗ ausente no catálogo' : '○ órfã no catálogo'}`
+        );
+      }
+    }
+  }
+  for (const s of result.sequences) {
+    if (s.status !== 'present') {
+      logger.info(
+        `  sequência ${s.dictName}: ${s.status === 'missing-in-catalog' ? '✗ ausente no catálogo' : '○ órfã no catálogo'} (${s.note})`
+      );
+    }
+  }
+  logger.info('═════════════════════════════════════════════════════════════');
 }
