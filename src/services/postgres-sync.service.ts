@@ -3557,6 +3557,10 @@ export async function directDropDictionaryObjects(
         });
         if (r.value.success && !r.value.reason) {
           logger.info(`  Procedure removida "${procName}".`);
+        } else if (!r.value.success) {
+          logger.warn(
+            `  Falha ao remover procedure "${procName}": ${r.value.reason ?? 'erro desconhecido'}`
+          );
         }
       } else {
         logger.warn(`  Falha ao remover procedure "${procName}": ${toMessage(r.error)}`);
@@ -3645,6 +3649,9 @@ export async function directDropDictionaryObjects(
               logger.info(`  View removida "${viewName}".`);
             }
           } else {
+            logger.warn(
+              `  Falha ao remover view "${viewName}": ${r.value.reason ?? 'erro desconhecido'}`
+            );
             result.results.push({
               object: viewName,
               type: 'view',
@@ -3761,6 +3768,10 @@ export async function directDropDictionaryObjects(
         });
         if (r.value.success && !r.value.reason) {
           logger.info(`  Índice removido "${item.name}".`);
+        } else if (!r.value.success) {
+          logger.warn(
+            `  Falha ao remover índice "${item.name}": ${r.value.reason ?? 'erro desconhecido'}`
+          );
         }
       } else {
         logger.warn(`  Falha ao remover índice "${item.name}": ${toMessage(r.error)}`);
@@ -4046,6 +4057,10 @@ export async function directDropDictionaryObjects(
         });
         if (r.value.success && !r.value.reason) {
           logger.info(`  Sequência removida "${seqName}".`);
+        } else if (!r.value.success) {
+          logger.warn(
+            `  Falha ao remover sequência "${seqName}": ${r.value.reason ?? 'erro desconhecido'}`
+          );
         }
       } else {
         logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(r.error)}`);
@@ -4079,6 +4094,9 @@ export async function directDropDictionaryObjects(
 
   if (totalFailed > 0) {
     result.success = false;
+    const failures = result.results.filter((r) => !r.success);
+    const failureMessages = failures.map((f) => `${f.object} (${f.reason ?? 'erro desconhecido'})`);
+    result.error = `${totalFailed} objeto(s) com falha: ${failureMessages.join('; ')}`;
     result.message += ` — ${totalFailed} objeto(s) com falha.`;
   }
 
