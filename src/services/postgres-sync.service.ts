@@ -3293,6 +3293,729 @@ export async function directDropSystemObjects(
   };
 }
 
+/** Resultado da remoção abrangente de objetos de sistema (dicionário completo). */
+export interface DropDictionaryResult {
+  success: boolean;
+  message: string;
+  error?: string;
+  droppedProcedures: string[];
+  droppedViews: string[];
+  droppedIndexes: string[];
+  droppedConstraints: string[];
+  droppedTables: string[];
+  droppedSequences: string[];
+  results: Array<{ object: string; type: string; success: boolean; reason?: string }>;
+}
+
+/**
+ * Remove todos os objetos de sistema do banco destino com base nas tabelas de
+ * dicionário (ss*), abrangendo todo o catálogo de sistema:
+ *
+ *   - Procedures / funções de trigger (ss036)
+ *   - Views (ss009 com view=1)
+ *   - Índices (ss013)
+ *   - Constraints FK/UNIQUE/CHECK/PK (ss032)
+ *   - Tabelas (ss009 com view=0)
+ *   - Sequências (ss014)
+ *
+ * A ordem de remoção respeita dependências para evitar erros de "não pode ser
+ * removido porque outros objetos dependem dele":
+ *
+ *   1. Procedures (funções de trigger)
+ *   2. Views dependentes
+ *   3. Índices
+ *   4. Constraints FK
+ *   5. Tabelas (elimina sequências OWNED BY e constraints próprias)
+ *   6. Sequências órfãs restantes
+ *
+ * Cada objeto é removido em sua própria sessão, com retry para dependências
+ * residuais. A remoção usa um pool de sessões independentes (padrão: 10
+ * simultâneas, configurável por FLUENT_SYNC_CONCURRENCY).
+ */
+export async function directDropDictionaryObjects(
+  source: Client,
+  dest: Client
+): Promise<DropDictionaryResult> {
+  const result: DropDictionaryResult = {
+    success: true,
+    message: 'Remoção de todos os objetos de sistema do dicionário (ss*).',
+    droppedProcedures: [],
+    droppedViews: [],
+    droppedIndexes: [],
+    droppedConstraints: [],
+    droppedTables: [],
+    droppedSequences: [],
+    results: [],
+  };
+  const concurrency = getSyncConcurrency();
+
+  // ------------------------------------------------------------------
+  // 1. Coletar nomes físicos de todos os objetos de sistema no catálogo
+  //    destino (pg_*), confirmados pelo dicionário (ss*) na origem.
+  // ------------------------------------------------------------------
+
+  // Ler ss009 da origem para saber quais tabelas/views são de sistema
+  const ss009Rows = await source.query(
+    `SELECT codtable,
+              COALESCE("view", 0)::int AS view,
+              table_sys,
+              export
+         FROM public.ss009
+        WHERE status = 0
+          AND codtable IS NOT NULL`
+  );
+  const dictRows = (ss009Rows.rows as Array<{
+    codtable: string;
+    view: number;
+    table_sys: number;
+    export: number;
+  }>);
+
+  // Resolver nomes físicos das tabelas/views de sistema
+  const allDestTables = await readSourceTables(dest);
+  const flaggedForTables = dictRows
+    .filter((r) => r.view === 0 && (r.table_sys === 1 || r.export === 1))
+    .map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }));
+  const { resolved: sysTablesResolved } = await resolveFlaggedTables(
+    allDestTables,
+    flaggedForTables
+  );
+  const systemTableNames = new Set(sysTablesResolved.map((r) => r.table));
+
+  // Views de sistema (view=1) - todas as views de ss009
+  const flaggedForViews = dictRows
+    .filter((r) => r.view === 1)
+    .map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 1 }));
+  const { resolved: sysViewsResolved } = await resolveFlaggedTables(
+    allDestTables,
+    flaggedForViews
+  );
+  const systemViewNames = new Set(sysViewsResolved.map((r) => r.table));
+
+  // Ler ss036 (procedures/triggers) da origem
+  const ss036Rows = await source.query(
+    `SELECT rotina AS name
+       FROM public.ss036
+      WHERE status = 1
+        AND rotina IS NOT NULL
+      ORDER BY rotina`
+  );
+  const dictProcedures = (ss036Rows.rows as Array<{ name: string }>).map(
+    (r) => String(r.name)
+  );
+
+  // Ler ss013 (índices) da origem
+  const ss013Rows = await source.query(
+    `SELECT c.index_ AS name, c.codtable AS table_name
+       FROM public.ss013 c
+      WHERE c.mostrar = 1
+        AND c.codtable IS NOT NULL
+      ORDER BY c.index_`
+  );
+  const dictIndexes = (ss013Rows.rows as Array<{
+    name: string;
+    table_name: string | null;
+  }>).map((r) => ({ name: String(r.name), tableName: String(r.table_name ?? '') }));
+
+  // Ler ss032 (constraints) da origem
+  const ss032Rows = await source.query(
+    `SELECT c.constname AS name, c.codtable AS table_name
+       FROM public.ss032 c
+      WHERE c.status = 1
+        AND c.constname IS NOT NULL
+      ORDER BY c.constname`
+  );
+  const dictConstraints = (ss032Rows.rows as Array<{
+    name: string;
+    table_name: string | null;
+  }>).map((r) => ({ name: String(r.name), tableName: String(r.table_name ?? '') }));
+
+  // Ler ss014 (sequências) da origem
+  const ss014Rows = await source.query(
+    `SELECT s.nome_sequence AS name
+       FROM public.ss014 s
+      WHERE s.status = 0
+        AND s.nome_sequence IS NOT NULL
+      ORDER BY s.nome_sequence`
+  );
+  const dictSequences = (ss014Rows.rows as Array<{ name: string }>).map(
+    (r) => String(r.name)
+  );
+
+  // ------------------------------------------------------------------
+  // 1a. Remover procedures / funções de trigger (ss036)
+  // ------------------------------------------------------------------
+  if (dictProcedures.length > 0) {
+    logger.info(
+      `Drop dicionário: removendo ${dictProcedures.length} procedure(s) — ${concurrency} sessão(ões) simultânea(s).`
+    );
+    const procRun = await runWithSessions(dictProcedures, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (procName, client) => {
+        // Verificar se existe antes de tentar remover
+        const exists = await client.query(
+          `SELECT 1 FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = $1
+              AND p.proname = $2`,
+          [TARGET_SCHEMA, procName]
+        );
+        if (exists.rows.length === 0) {
+          return { object: procName, type: 'procedure', success: true, reason: 'não existe' };
+        }
+        try {
+          await client.query(`DROP FUNCTION IF EXISTS ${qualified(procName)} CASCADE`);
+          return { object: procName, type: 'procedure', success: true };
+        } catch (error) {
+          return {
+            object: procName,
+            type: 'procedure',
+            success: false,
+            reason: toMessage(error),
+          };
+        }
+      },
+    });
+    for (const r of procRun) {
+      const procName = dictProcedures[r.index];
+      if (r.ok && r.value) {
+        result.droppedProcedures.push(procName);
+        result.results.push({
+          object: procName,
+          type: 'procedure',
+          success: r.value.success,
+          reason: r.value.reason,
+        });
+        if (r.value.success && !r.value.reason) {
+          logger.info(`  Procedure removida "${procName}".`);
+        }
+      } else {
+        logger.warn(`  Falha ao remover procedure "${procName}": ${toMessage(r.error)}`);
+        result.results.push({
+          object: procName,
+          type: 'procedure',
+          success: false,
+          reason: r.error ? toMessage(r.error) : 'erro desconhecido',
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 1b. Remover views de sistema (ss009 view=1)
+  // ------------------------------------------------------------------
+  const destViews = await dest.query(
+    `SELECT c.relname AS view_name, c.relkind AS relkind
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind IN ('v', 'm')`,
+    [TARGET_SCHEMA]
+  );
+  const systemViewNamesInDest = (destViews.rows as Array<{ view_name: string; relkind: string }>).filter(
+    (v) => systemViewNames.has(v.view_name)
+  );
+
+  if (systemViewNamesInDest.length > 0) {
+    let viewsRemaining = systemViewNamesInDest.map((v) => v.view_name);
+    while (viewsRemaining.length > 0) {
+      const viewItems = [...viewsRemaining];
+      const viewRun = await runWithSessions(viewItems, {
+        concurrency,
+        createSession: createDestWorkerSession,
+        stopOnError: false,
+        handler: async (viewName, client) => {
+          const exists = await client.query(
+            `SELECT c.relkind
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relname = $1
+                AND n.nspname = $2
+                AND c.relkind IN ('v', 'm')`,
+            [viewName, TARGET_SCHEMA]
+          );
+          if (exists.rows.length === 0) {
+            return { object: viewName, type: 'view', success: true, reason: 'não existe' };
+          }
+          const relkind = String(exists.rows[0]['relkind']);
+          try {
+            if (relkind === 'm') {
+              await client.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
+            } else {
+              await client.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
+            }
+            return { object: viewName, type: 'view', success: true };
+          } catch (error) {
+            return {
+              object: viewName,
+              type: 'view',
+              success: false,
+              reason: toMessage(error),
+            };
+          }
+        },
+      });
+
+      const resolvedThisPass = new Set<string>();
+      for (const r of viewRun) {
+        const viewName = viewItems[r.index];
+        if (r.ok && r.value) {
+          resolvedThisPass.add(viewName);
+          if (r.value.success) {
+            result.droppedViews.push(viewName);
+            result.results.push({
+              object: viewName,
+              type: 'view',
+              success: true,
+              reason: r.value.reason,
+            });
+            if (!r.value.reason) {
+              logger.info(`  View removida "${viewName}".`);
+            }
+          } else {
+            result.results.push({
+              object: viewName,
+              type: 'view',
+              success: false,
+              reason: r.value.reason,
+            });
+          }
+        } else {
+          logger.warn(`  View "${viewName}" adiada: ${toMessage(r.error)}`);
+        }
+      }
+      if (resolvedThisPass.size === 0) {
+        for (const viewName of viewsRemaining) {
+          logger.warn(`  Falha ao remover view "${viewName}" (dependência não satisfeita).`);
+        }
+        break;
+      }
+      viewsRemaining = viewsRemaining.filter((v) => !resolvedThisPass.has(v));
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 2. Coletar OIDs das tabelas de sistema existentes no destino
+  // ------------------------------------------------------------------
+  const orderedTables = Array.from(systemTableNames).sort().filter((t) =>
+    allDestTables.some((dt) => dt.name === t)
+  );
+  const targetOids: number[] = [];
+  const tableOids = new Map<string, number>();
+  for (const t of orderedTables) {
+    const row = allDestTables.find((dt) => dt.name === t);
+    // readSourceTables não retorna oid, então consultamos pg_class diretamente
+  }
+  const tableOidRows = await dest.query(
+    `SELECT c.relname, c.oid
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1
+        AND c.relkind IN ('r', 'p')
+        AND c.relname = ANY($2::text[])`,
+    [TARGET_SCHEMA, orderedTables]
+  );
+  for (const row of tableOidRows.rows as Array<Record<string, unknown>>) {
+    tableOids.set(String(row['relname']), Number(row['oid']));
+    targetOids.push(Number(row['oid']));
+  }
+
+  // ------------------------------------------------------------------
+  // 3. Remover índices de sistema (ss013) - antes das tabelas
+  // ------------------------------------------------------------------
+  const indexesToDrop: Array<{ name: string; tableName: string }> = [];
+  if (targetOids.length > 0) {
+    const idxRows = await dest.query(
+      `SELECT i.relname AS index_name, t.relname AS table_name
+         FROM pg_index ix
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_class t ON t.oid = ix.indrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = $1
+          AND ix.indrelid = ANY($2::oid[])
+        ORDER BY i.relname`,
+      [TARGET_SCHEMA, targetOids]
+    );
+    for (const row of idxRows.rows as Array<{ index_name: string; table_name: string }>) {
+      indexesToDrop.push({ name: row.index_name, tableName: row.table_name });
+    }
+  } else {
+    // Sem tabelas alvo: remover índices de ss013 que existam no catálogo
+    for (const idx of dictIndexes) {
+      const exists = await dest.query(
+        `SELECT 1 FROM pg_class i
+           JOIN pg_namespace n ON n.oid = i.relnamespace
+          WHERE n.nspname = $1
+            AND i.relname = $2
+            AND i.relkind = 'i'`,
+        [TARGET_SCHEMA, idx.name]
+      );
+      if (exists.rows.length > 0) {
+        indexesToDrop.push({ name: idx.name, tableName: idx.tableName });
+      }
+    }
+  }
+
+  if (indexesToDrop.length > 0) {
+    logger.info(
+      `Drop dicionário: removendo ${indexesToDrop.length} índice(s) — ${concurrency} sessão(ões) simultânea(s).`
+    );
+    const idxRun = await runWithSessions(indexesToDrop, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (item, client) => {
+        try {
+          await client.query(`DROP INDEX IF EXISTS ${qualified(item.name)}`);
+          return { object: item.name, type: 'index', success: true };
+        } catch (error) {
+          return {
+            object: item.name,
+            type: 'index',
+            success: false,
+            reason: toMessage(error),
+          };
+        }
+      },
+    });
+    for (const r of idxRun) {
+      const item = indexesToDrop[r.index];
+      if (r.ok && r.value) {
+        result.droppedIndexes.push(item.name);
+        result.results.push({
+          object: item.name,
+          type: 'index',
+          success: r.value.success,
+          reason: r.value.reason,
+        });
+        if (r.value.success && !r.value.reason) {
+          logger.info(`  Índice removido "${item.name}".`);
+        }
+      } else {
+        logger.warn(`  Falha ao remover índice "${item.name}": ${toMessage(r.error)}`);
+        result.results.push({
+          object: item.name,
+          type: 'index',
+          success: false,
+          reason: r.error ? toMessage(r.error) : 'erro desconhecido',
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 4. Remover constraints FK que referenciam tabelas de sistema
+  // ------------------------------------------------------------------
+  if (targetOids.length > 0) {
+    const fkRows = await dest.query(
+      `SELECT con.conname,
+              child.relname AS child_table
+         FROM pg_constraint con
+         JOIN pg_class child ON child.oid = con.conrelid
+         JOIN pg_namespace cn ON cn.oid = child.relnamespace
+        WHERE con.contype = 'f'
+          AND con.confrelid = ANY($1::oid[])
+          AND cn.nspname = $2`,
+      [targetOids, TARGET_SCHEMA]
+    );
+    const fksByChild = new Map<string, string[]>();
+    for (const row of fkRows.rows as Array<{ conname: string; child_table: string }>) {
+      const list = fksByChild.get(row.child_table) ?? [];
+      list.push(row.conname);
+      fksByChild.set(row.child_table, list);
+    }
+
+    if (fksByChild.size > 0) {
+      const fkItems = Array.from(fksByChild.entries()).map(([childTable, constraints]) => ({
+        childTable,
+        constraints,
+      }));
+      logger.info(
+        `Drop dicionário: removendo ${fkRows.rows.length} FK(s) em ${fkItems.length} tabela(s) — ${concurrency} sessão(ões) simultânea(s).`
+      );
+      const fkRun = await runWithSessions(fkItems, {
+        concurrency,
+        createSession: createDestWorkerSession,
+        stopOnError: false,
+        handler: async (item, client) => {
+          const dropped: string[] = [];
+          const failed: Array<{ name: string; error: string }> = [];
+          for (const conName of item.constraints) {
+            try {
+              await client.query(
+                `ALTER TABLE ${qualified(item.childTable)} DROP CONSTRAINT IF EXISTS ${quoteIdent(conName)}`
+              );
+              dropped.push(conName);
+            } catch (error) {
+              failed.push({ name: conName, error: toMessage(error) });
+            }
+          }
+          return { childTable: item.childTable, dropped, failed };
+        },
+      });
+      for (const r of fkRun) {
+        const item = fkItems[r.index];
+        if (!r.ok || !r.value) {
+          logger.warn(
+            `  Falha ao remover constraints FK da tabela "${item.childTable}": ${toMessage(r.error)}`
+          );
+          continue;
+        }
+        for (const conName of r.value.dropped) {
+          result.droppedConstraints.push(`${item.childTable}.${conName}`);
+          result.results.push({
+            object: `${item.childTable}.${conName}`,
+            type: 'constraint',
+            success: true,
+          });
+          logger.info(`  Constraint FK removida "${conName}" em "${item.childTable}".`);
+        }
+        for (const failure of r.value.failed) {
+          logger.warn(`  Falha ao remover constraint FK "${failure.name}": ${failure.error}`);
+          result.results.push({
+            object: `${item.childTable}.${failure.name}`,
+            type: 'constraint',
+            success: false,
+            reason: failure.error,
+          });
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 5. Remover tabelas de sistema (ss009 view=0)
+  // ------------------------------------------------------------------
+  if (orderedTables.length > 0) {
+    logger.info(
+      `Drop dicionário: removendo ${orderedTables.length} tabela(s) de sistema — ${concurrency} sessão(ões) simultânea(s).`
+    );
+    const tableRun = await runWithSessions(orderedTables, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (tableName, client) => {
+        await client.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
+        return { tableName };
+      },
+    });
+    const failedTables: string[] = [];
+    for (const r of tableRun) {
+      const tableName = orderedTables[r.index];
+      if (!r.ok || !r.value) {
+        logger.warn(`  Falha ao remover tabela "${tableName}": ${toMessage(r.error)}`);
+        failedTables.push(tableName);
+        continue;
+      }
+      result.droppedTables.push(tableName);
+      result.results.push({
+        object: tableName,
+        type: 'table',
+        success: true,
+      });
+      logger.info(`  Tabela removida "${tableName}".`);
+    }
+
+    // Retry para tabelas que falharam por dependências
+    if (failedTables.length > 0) {
+      logger.info(
+        `Drop dicionário: ${failedTables.length} tabela(s) pendentes de retry por dependências.`
+      );
+      const retryFailed: string[] = [];
+      for (const tableName of failedTables) {
+        const tableOidResult = await dest.query(
+          `SELECT oid FROM pg_class WHERE relname = $1 AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $2)`,
+          [tableName, TARGET_SCHEMA]
+        );
+        const tableOid = tableOidResult.rows?.[0]?.oid;
+        if (!tableOid) continue;
+
+        // Tentar remover views dependentes restantes
+        const depViews = await dest.query(
+          `SELECT c.relname, c.relkind
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relkind IN ('v', 'm')
+              AND pg_get_viewdef(c.oid) LIKE $2`,
+          [TARGET_SCHEMA, `%${tableName}%`]
+        );
+        for (const v of depViews.rows as Array<{ relname: string; relkind: string }>) {
+          const viewName = String(v.relname);
+          const relkind = String(v.relkind);
+          try {
+            if (relkind === 'm') {
+              await dest.query(`DROP MATERIALIZED VIEW IF EXISTS ${qualified(viewName)}`);
+            } else {
+              await dest.query(`DROP VIEW IF EXISTS ${qualified(viewName)}`);
+            }
+            result.droppedViews.push(viewName);
+            result.results.push({
+              object: viewName,
+              type: 'view',
+              success: true,
+            });
+            logger.info(`  View removida (retry) "${viewName}".`);
+          } catch (error) {
+            logger.warn(`  Falha ao remover view (retry) "${viewName}": ${toMessage(error)}`);
+          }
+        }
+
+        // Tentar remover FKs restantes
+        const fkResult2 = await dest.query(
+          `SELECT conname, conrelid FROM pg_constraint WHERE confrelid = $1 AND contype = 'f'`,
+          [tableOid]
+        );
+        for (const fk of fkResult2.rows as Array<{ conname: string; conrelid: number }>) {
+          const conName = String(fk.conname);
+          const childOid = Number(fk.conrelid);
+          const childResult = await dest.query(
+            `SELECT nspname || '.' || relname
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.oid = $1`,
+            [childOid]
+          );
+          const childTableRow = childResult.rows?.[0] as
+            | Record<string, unknown>
+            | undefined;
+          const childTableFull = childTableRow
+            ? String(
+                childTableRow.nspname ||
+                  childTableRow.relname ||
+                  childTableRow['?column?'] ||
+                  ''
+              )
+            : '';
+          if (!childTableFull) continue;
+          const childTable = childTableFull.split('.').pop() ?? childTableFull;
+          try {
+            await dest.query(`ALTER TABLE ${qualified(childTable)} DROP CONSTRAINT ${conName}`);
+            result.droppedConstraints.push(`${childTable}.${conName}`);
+            result.results.push({
+              object: `${childTable}.${conName}`,
+              type: 'constraint',
+              success: true,
+            });
+            logger.info(`  Constraint FK removida (retry) "${conName}" em "${childTable}".`);
+          } catch (error) {
+            logger.warn(
+              `  Falha ao remover constraint FK (retry) "${conName}": ${toMessage(error)}`
+            );
+          }
+        }
+
+        // Tentar remover a tabela novamente
+        try {
+          await dest.query(`DROP TABLE IF EXISTS ${qualified(tableName)}`);
+          result.droppedTables.push(tableName);
+          result.results.push({
+            object: tableName,
+            type: 'table',
+            success: true,
+          });
+          logger.info(`  Tabela removida (retry) "${tableName}".`);
+        } catch (error) {
+          logger.warn(`  Falha definitiva ao remover tabela "${tableName}": ${toMessage(error)}`);
+          retryFailed.push(tableName);
+        }
+      }
+      if (retryFailed.length > 0) {
+        logger.warn(
+          `Drop dicionário: ${retryFailed.length} tabela(s) não puderam ser removidas (dependências externas).`
+        );
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 6. Remover sequências órfãs (ss014) que não sejam OWNED BY tabela
+  // ------------------------------------------------------------------
+  if (dictSequences.length > 0) {
+    const seqNames = dictSequences;
+    const seqRun = await runWithSessions(seqNames, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (seqName, client) => {
+        const exists = await client.query(
+          `SELECT 1
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND c.relkind = 'S'`,
+          [TARGET_SCHEMA, seqName]
+        );
+        if (exists.rows.length === 0) {
+          return { object: seqName, type: 'sequence', success: true, reason: 'não existe' };
+        }
+        try {
+          await client.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
+          return { object: seqName, type: 'sequence', success: true };
+        } catch (error) {
+          return {
+            object: seqName,
+            type: 'sequence',
+            success: false,
+            reason: toMessage(error),
+          };
+        }
+      },
+    });
+    for (const r of seqRun) {
+      const seqName = seqNames[r.index];
+      if (r.ok && r.value) {
+        result.droppedSequences.push(seqName);
+        result.results.push({
+          object: seqName,
+          type: 'sequence',
+          success: r.value.success,
+          reason: r.value.reason,
+        });
+        if (r.value.success && !r.value.reason) {
+          logger.info(`  Sequência removida "${seqName}".`);
+        }
+      } else {
+        logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(r.error)}`);
+        result.results.push({
+          object: seqName,
+          type: 'sequence',
+          success: false,
+          reason: r.error ? toMessage(r.error) : 'erro desconhecido',
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 7. Resumo
+  // ------------------------------------------------------------------
+  const totalDropped =
+    result.droppedProcedures.length +
+    result.droppedViews.length +
+    result.droppedIndexes.length +
+    result.droppedConstraints.length +
+    result.droppedTables.length +
+    result.droppedSequences.length;
+  const totalFailed = result.results.filter((r) => !r.success).length;
+
+  result.message =
+    `Drop dicionário concluído: ${totalDropped} objeto(s) removido(s), ${totalFailed} falha(ões). ` +
+    `(procedures=${result.droppedProcedures.length}, views=${result.droppedViews.length}, ` +
+    `índices=${result.droppedIndexes.length}, constraints=${result.droppedConstraints.length}, ` +
+    `tabelas=${result.droppedTables.length}, sequências=${result.droppedSequences.length})`;
+
+  if (totalFailed > 0) {
+    result.success = false;
+    result.message += ` — ${totalFailed} objeto(s) com falha.`;
+  }
+
+  return result;
+}
+
 // ============================================================================
 // De/para: dicionário (ss*) x catálogo PostgreSQL (pg_*)
 // ============================================================================

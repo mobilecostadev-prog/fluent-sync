@@ -23,6 +23,7 @@ import type {
   DataExportResult,
   DropResult,
 } from './services/initialize-database';
+import type { DropDictionaryResult } from './services/postgres-sync.service';
 import {
   setupSupabaseConfiguration,
   addSupabaseConfiguration,
@@ -37,6 +38,7 @@ import {
   getConnectionConfig,
   reconcileDictionary,
   printDictionaryReconcile,
+  directDropDictionaryObjects,
 } from './services/postgres-sync.service';
 
 let prismaInstance: PrismaClient | null = null;
@@ -251,6 +253,29 @@ async function main() {
       break;
     }
 
+    case 'drop:dictionary:supabase': {
+      logger.info('Remoção: removendo TODOS os objetos de sistema do dicionário (procedures, views, índices, constraints, tabelas, sequências)');
+      if (!process.env.SUPABASE_SOURCE_URL || !process.env.SUPABASE_DEST_URL) {
+        logger.error('É necessário configurar as variáveis SUPABASE_SOURCE_URL e SUPABASE_DEST_URL no .env.');
+        process.exitCode = 1;
+        break;
+      }
+      const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
+      const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
+      await Promise.all([source.connect(), dest.connect()]);
+      const dropResult = await directDropDictionaryObjects(source, dest);
+      if (dropResult.success) {
+        logger.success(`Remoção de objetos de sistema do dicionário concluída: ${dropResult.message}`);
+        logger.info(`Procedures removidas: ${dropResult.droppedProcedures.length}, Views removidas: ${dropResult.droppedViews.length}, Índices removidos: ${dropResult.droppedIndexes.length}, Constraints removidas: ${dropResult.droppedConstraints.length}, Tabelas removidas: ${dropResult.droppedTables.length}, Sequências removidas: ${dropResult.droppedSequences.length}`);
+      } else {
+        logger.error(`❌ Falha ao remover objetos de sistema do dicionário: ${dropResult.error ?? 'sem erro detalhado'}`);
+        process.exitCode = 1;
+      }
+      try { await source.end(); } catch { /* ignore */ }
+      try { await dest.end(); } catch { /* ignore */ }
+      break;
+    }
+
     case 'reconcile:dictionary': {
       logger.info('De/para: cruzando dicionário (ss*) com catálogo (pg_*) do destino');
       if (!process.env.SUPABASE_SOURCE_URL || !process.env.SUPABASE_DEST_URL) {
@@ -418,6 +443,7 @@ async function main() {
       logger.info('  node dist/index.js import:supabase [t1,t2]      - Aplicar estrutura do fonte no destino e exportar dados (filtro opcional de tabelas)');
       logger.info('  node dist/index.js sync:supabase [t1,t2]        - Sincronização completa fonte -> destino (estrutura + dados; filtro opcional; dependências incluídas automaticamente)');
       logger.info('  node dist/index.js drop:system:supabase          - Remove objetos de sistema do destino marcados com ss009.table_sys=1 ou export=1 (views, sequências, tabelas)');
+      logger.info('  node dist/index.js drop:dictionary:supabase      - Remove TODOS os objetos de sistema do dicionário (procedures, views, índices, constraints, tabelas, sequências)');
       logger.info('  node dist/index.js reconcile:dictionary          - De/para: cruza dicionário (ss009/ss012/ss013/ss032/ss036/ss014) com catálogo (pg_tables/columns/index/constraint/trigger/sequence)');
       logger.info('  node dist/index.js drop:database                 - Remove todos os objetos do banco destino (tables, triggers, procedures, views) com CASCADE');
       logger.info('  node dist/index.js export:and:import:supabase   - Alias para sincronização completa');
