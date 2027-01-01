@@ -1067,13 +1067,76 @@ async function ensureExternalTriggerFunction(
   return triggerFunctionResolvable(client, trigger);
 }
 
+/**
+ * Palavras/tokens que não podem aparecer em uma definição de constraint injetada
+ * dinamicamente (proteção contra injeção via catálogo comprometido).
+ */
+const CONSTRAINT_FORBIDDEN_TOKENS = [
+  ';',
+  '--',
+  '/*',
+  '*/',
+  'DROP ',
+  'DELETE ',
+  'UPDATE ',
+  'INSERT ',
+  'TRUNCATE ',
+  'EXECUTE ',
+  'COPY ',
+];
+
+function validateConstraintDefinition(definition: string): void {
+  const upper = definition.toUpperCase();
+  for (const token of CONSTRAINT_FORBIDDEN_TOKENS) {
+    if (upper.includes(token.toUpperCase())) {
+      throw new Error(
+        `Definição de constraint contém token não permitido: "${token}"`
+      );
+    }
+  }
+}
+
+/**
+ * Adiciona uma constraint (PK / UNIQUE / CHECK / FK) a uma tabela existente.
+ * A definição é lida do catálogo (`pg_get_constraintdef`) e validada antes de
+ * ser injetada no DDL, evitando injeção de SQL através do dicionário.
+ */
 async function addConstraint(client: Client, tableName: string, con: SourceConstraint): Promise<void> {
+  validateConstraintDefinition(con.definition);
   await client.query(
     `ALTER TABLE ${qualified(tableName)} ADD CONSTRAINT ${quoteIdent(con.name)} ${con.definition}`
   );
 }
 
+/**
+ * Tokens que não podem aparecer em uma definição de índice injetada dinamicamente
+ * (proteção contra injeção via catálogo comprometido).
+ */
+const INDEX_FORBIDDEN_TOKENS = [
+  ';',
+  '--',
+  '/*',
+  '*/',
+  'DROP ',
+  'DELETE ',
+  'UPDATE ',
+  'INSERT ',
+  'TRUNCATE ',
+  'EXECUTE ',
+  'COPY ',
+];
+
+function validateIndexDefinition(definition: string): void {
+  const upper = definition.toUpperCase();
+  for (const token of INDEX_FORBIDDEN_TOKENS) {
+    if (upper.includes(token.toUpperCase())) {
+      throw new Error(`Definição de índice contém token não permitido: "${token}"`);
+    }
+  }
+}
+
 function toCreateIndexIfNotExists(indexDefinition: string): string {
+  validateIndexDefinition(indexDefinition);
   return indexDefinition.replace(
     /^CREATE\s+(UNIQUE\s+)?INDEX\s+/i,
     (_match, unique: string | undefined) => `CREATE ${unique ?? ''}INDEX IF NOT EXISTS `
@@ -1146,11 +1209,6 @@ function buildCreateSequenceSql(sequence: SourceSequence): string {
  * Efetiva os objetos aplicados até aqui (checkpoint): COMMIT + BEGIN abre um novo
  * ciclo transacional, garantindo que o que já foi aplicado permaneça no banco destino
  * mesmo que uma fase posterior falhe.
- */
-/**
- * Efetiva os objetos aplicados até aqui (checkpoint): COMMIT + BEGIN abre um novo
- * ciclo transacional, garantindo que o que já foi aplicado permaneça no banco destino
- * mesmo que uma fase posterior falhe.
  * @param inTransaction flag atual de estado da transação (será definido como false após o COMMIT)
  */
 async function commitCheckpoint(dest: Client, label: string, inTransaction: boolean): Promise<void> {
@@ -1214,13 +1272,15 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     // Efetivar dicionário inicial como checkpoint
     await commitCheckpoint(dest, 'sincronização do dicionário inicial', inTransaction);
  
-    // **Releitura da estrutura do destino após o dicionário sincronizado**
-    // A partir daqui, a estrutura aplicada vem do PRÓPRIO banco destino, que
-    // agora contém as tabelas de dicionário (ss*) recém-sincronizadas — e não
-    // mais de um snapshot lido antes da sincronização do dicionário.
-    logger.info('[Fase Dicionário] Releitura da estrutura do destino (tabelas ss* já sincronizadas)');
+    // **Releitura da estrutura após o dicionário sincronizado**
+    // A estrutura aplicada vem do banco FONTE (mesmo client usado para ler
+    // dependências), que agora reflete o dicionário recém-sincronizado no
+    // destino — e não mais do snapshot lido antes da sincronização do dicionário.
+    // As dependências (FKs, funções de trigger) são resolvidas contra o banco
+    // informado em destClient, que pode estar vazio na primeira sincronização.
+    logger.info('[Fase Dicionário] Releitura da estrutura (tabelas ss* já sincronizadas no destino)');
     // Preserva a seleção original (incluindo dependências expandidas). Chamar
-    // sem nomes fazia o refresh voltar apenas às tabelas de ss009, descartando
+    // sem nomes faria o refresh voltar apenas às tabelas de ss009, descartando
     // as tabelas incluídas por dependência.
     const selectedTableNames = structures.map((s) => s.table.name);
     const refreshedSnapshot = await readSourceStructures(selectedTableNames, dest);
@@ -1324,8 +1384,17 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
         const tableName = structure.table.name;
         await runInTransaction(client, async () => {
           for (const index of structure.indexes) {
-            await client.query(toCreateIndexIfNotExists(index.definition));
-            logger.info(`  → Índice "${index.name}" aplicado em "${tableName}"`);
+            await client.query('SAVEPOINT sp_fluent_index');
+            try {
+              await client.query(toCreateIndexIfNotExists(index.definition));
+              await client.query('RELEASE SAVEPOINT sp_fluent_index');
+              logger.info(`  → Índice "${index.name}" aplicado em "${tableName}"`);
+            } catch (error) {
+              await client.query('ROLLBACK TO SAVEPOINT sp_fluent_index');
+              logger.warn(
+                `Índice "${index.name}" de "${tableName}" ignorado: ${toMessage(error) || String(error)}`
+              );
+            }
           }
         });
       },
@@ -2282,7 +2351,8 @@ function logDataPhaseResult(data: DataExportResult): void {
 }
 
 async function runDataExportForStructures(
-  snapshot: SourceSnapshot
+  snapshot: SourceSnapshot,
+  tableNames?: string[]
 ): Promise<DataExportResult> {
   // Identificar tabelas marcadas com export=1 no banco fonte (ss009)
   // Independente de o destino estar vazio ou não - dados vêm sempre da fonte
@@ -2308,12 +2378,15 @@ async function runDataExportForStructures(
       };
     }
 
-    logger.info(`Exportação de dados: iniciando fase de dados (${flaggedTableNames.length} tabela(s) com ss009.export=1 do fonte)`);
-    // Exportar dados do banco fonte (flaggedFromDest=false).
+    // Quando há um conjunto de tabelas processadas no sync, exportar dados apenas
+    // dessas tabelas, respeitando o filtro informado ao comando.
     // Não filtrar por codtable: a função resolve os codtables de ss009 para os
-    // nomes físicos e espera receber nomes físicos no filtro. Passando undefined
-    // exportamos todas as tabelas resolvidas com export=1.
-    return directExportDataFromSourceToDest(undefined, {
+    // nomes físicos e espera receber nomes físicos no filtro.
+    logger.info(
+      `Exportação de dados: iniciando fase de dados (${flaggedTableNames.length} tabela(s) com ss009.export=1 do fonte)` +
+        (tableNames && tableNames.length > 0 ? `, filtro: ${tableNames.join(', ')}` : '')
+    );
+    return directExportDataFromSourceToDest(tableNames, {
       warnUnselected: false,
       flaggedFromDest: false,
     });
@@ -2393,7 +2466,7 @@ async function applySchema(
     // Apenas apos a confirmacao estrutural e validacao de tabelas, iniciamos a fase de exportacao de dados.
     // Isso garante que todas as tabelas, colunas, indices e constraints estejam no destino
     // antes de tentarmos inserir dados, evitando erros de FK, NOT NULL, defaults, etc.
-    const data = await runDataExportForStructures(snapshot);
+    const data = await runDataExportForStructures(snapshot, tablesToProcess);
     logDataPhaseResult(data);
     if (!data.success) {
       try { await destForDeps?.end(); } catch { /* ignore */ }
@@ -2506,7 +2579,7 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
     );
 
     logger.info('Fase 3/3: Exportando dados das tabelas com ss009.export=1');
-    const data = await runDataExportForStructures(snapshot);
+    const data = await runDataExportForStructures(snapshot, tablesToProcess);
     logDataPhaseResult(data);
     if (!data.success) {
       try { await destForDeps?.end(); } catch { /* ignore */ }

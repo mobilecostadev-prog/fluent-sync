@@ -131,8 +131,8 @@ export function translateMacros(sql: string, ctx: TranslateContext): { sql: stri
   let result = sql ?? '';
   let error = false;
 
-  // 1) ALIAS####??? -> nome físico da rotina referenciada
-  result = result.replace(/([A-Za-z_][A-Za-z0-9_]*)####\?\?\?/gi, (_match, alias: string) => {
+  // 1) ALIAS####??? / ALIAS####000 -> nome físico da rotina referenciada
+  result = result.replace(/([A-Za-z_][A-Za-z0-9_]*)####(?:\?\?\?|000)/gi, (_match, alias: string) => {
     const physical = ctx.procAliasToPhysical.get(alias.toUpperCase());
     if (physical == null) {
       error = true;
@@ -876,9 +876,9 @@ export async function applyCatalogProcedures(
       continue;
     }
 
-    // Validação das referências ALIAS####??? (ProcPrepare: 2145-2219)
+    // Validação das referências ALIAS####??? / ALIAS####000 (ProcPrepare: 2145-2219)
     let invalidReference = false;
-    const refRe = /([A-Za-z_][A-Za-z0-9_]*)####\?\?\?/gi;
+    const refRe = /([A-Za-z_][A-Za-z0-9_]*)####(?:\?\?\?|000)/gi;
     let match: RegExpExecArray | null;
     while ((match = refRe.exec(stmt)) !== null) {
       const alias = match[1].toUpperCase();

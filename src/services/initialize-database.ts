@@ -1,6 +1,4 @@
-import { execFile } from 'child_process';
 import * as path from 'path';
-import { promisify } from 'util';
 import { logger } from './logger';
 
 export {
@@ -22,13 +20,11 @@ export type {
   DropResult,
 } from './postgres-sync.service';
 
-const execFileAsync = promisify(execFile);
-
 /**
  * Inicializa o banco local configurado em DB_URL.
- * Utiliza o fluxo de sincronização de dicionário de dados (ss* tables)
- * ao invés do schema do Prisma.
- * Executa syncDictionaryByStamp seguida de applyStructuresToDest.
+ * Placeholder: a inicialização real deve delegar ao fluxo principal de sincronização
+ * (directSyncFromSourceToDest), que executa syncDictionaryByStamp e
+ * applyStructuresToDest sobre o dicionário de dados (ss* tables).
  */
 export async function handler(): Promise<{ statusCode: number; body: string }> {
   const projectRoot = path.resolve(__dirname, '..', '..');
