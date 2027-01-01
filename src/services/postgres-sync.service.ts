@@ -2852,7 +2852,6 @@ export async function directSyncFromSourceToDest(tableNames?: string[]): Promise
  * simultâneas, configurável por FLUENT_SYNC_CONCURRENCY).
  */
 export async function directDropSystemObjects(
-  source: Client,
   dest: Client
 ): Promise<DropResult> {
   const result: DropResult = {
@@ -2884,51 +2883,19 @@ export async function directDropSystemObjects(
   );
 
   if (destTableNames.length === 0) {
-    result.message = 'Nenhuma tabela encontrada no destino.';
-    return result;
-  }
-
-  // ------------------------------------------------------------------
-  // 2. Confirmar com a origem (ss009) quais tabelas são de sistema
-  //    (table_sys=1 ou export=1, view=0)
-  // ------------------------------------------------------------------
-  const flaggedRows = await source.query(
-    `SELECT codtable FROM ${qualified('ss009')}
-       WHERE (table_sys = 1 OR export = 1)
-         AND status = 0
-         AND COALESCE("view", 0) = 0
-         AND codtable IS NOT NULL`
-  );
-
-  // Resolve nomes físicos das tabelas sinalizadas na origem
-  const allSourceTables = await readSourceTables(source);
-  const { resolved } = await resolveFlaggedTables(
-    allSourceTables,
-    flaggedRows.rows.map((r) => ({ codtable: String(r.codtable ?? ''), descricao: null, view: 0 }))
-  );
-
-  const systemTableNames = new Set(
-    resolved.map((rt) => physicalNameByModo(rt.table, 0)) // tables default to modo 0
-  );
-
-  // Interseção: tabelas que existem no destino E são confirmadas como sistema na origem
-  const tablesToDrop = destTableNames.filter((t) => systemTableNames.has(t));
-
-  // Ordenação heurística: nomes em ordem reversa para tentar dropar tabelas "filhas" primeiro
-  tablesToDrop.sort((a, b) => b.localeCompare(a));
-
-  if (tablesToDrop.length === 0) {
-    result.message =
-      'Nenhuma tabela de sistema confirmada em ss009 foi encontrada no destino.';
+    result.message = 'Nenhuma tabela de sistema (prefixo ss*) encontrada no destino.';
     return result;
   }
 
   logger.info(
-    `Drop sistema: ${tablesToDrop.length} tabela(s) confirmada(s) em ss009 para remoção (de ${destTableNames.length} existente(s) no destino).`
+    `Drop sistema: ${destTableNames.length} tabela(s) de sistema (ss*) encontrada(s) no destino para remoção.`
   );
 
+  const tablesToDrop = destTableNames.sort((a, b) => b.localeCompare(a));
+  const tablesToDropSet = new Set(tablesToDrop);
+
   // ------------------------------------------------------------------
-  // 2. Coletar views no destino que referenciam essas tabelas (para dropar primeiro)
+  // 2. Coletar views no destino com prefixo ss* (para dropar primeiro)
   // ------------------------------------------------------------------
   const destViews = await dest.query(
     `SELECT c.relname AS view_name,
@@ -2937,19 +2904,16 @@ export async function directDropSystemObjects(
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = $1
-        AND c.relkind IN ('v', 'm')`,
+        AND c.relkind IN ('v', 'm')
+        AND c.relname LIKE 'ss%'
+      ORDER BY c.relname`,
     [TARGET_SCHEMA]
   );
 
-  const tablesToDropSet = new Set(tablesToDrop);
   const viewNamesToDrop: string[] = [];
 
   for (const v of destViews.rows as Array<Record<string, unknown>>) {
-    const viewName = String(v['view_name']);
-    const viewDef = String(v['view_def']);
-    if (Array.from(tablesToDropSet).some((t) => new RegExp(`\\b${t}\\b`).test(viewDef))) {
-      viewNamesToDrop.push(viewName);
-    }
+    viewNamesToDrop.push(String(v['view_name']));
   }
 
   // Dropar views em passadas paralelas: views que dependem de outras views
@@ -3281,11 +3245,141 @@ export async function directDropSystemObjects(
   }
 
   // ------------------------------------------------------------------
-  // 6. Retornar resumo
+  // 6. Remover sequências órfãs com prefixo ss* (não OWNED BY tabela)
   // ------------------------------------------------------------------
+  const orphanSeqRows = await dest.query(
+    `SELECT s.relname AS name
+       FROM pg_class s
+       JOIN pg_namespace n ON n.oid = s.relnamespace
+      WHERE n.nspname = $1
+        AND s.relkind = 'S'
+        AND s.relname LIKE 'ss%'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_depend d WHERE d.objid = s.oid AND d.deptype = 'a'
+        )
+      ORDER BY s.relname`,
+    [TARGET_SCHEMA]
+  );
+  const orphanSequences = (orphanSeqRows.rows as Array<{ name: string }>).map(
+    (r) => r.name
+  );
+
+  if (orphanSequences.length > 0) {
+    const seqRun = await runWithSessions(orphanSequences, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (seqName, client) => {
+        const exists = await client.query(
+          `SELECT 1
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND c.relname = $2
+              AND c.relkind = 'S'`,
+          [TARGET_SCHEMA, seqName]
+        );
+        if (exists.rows.length === 0) {
+          return { object: seqName, type: 'sequence', success: true, reason: 'não existe' };
+        }
+        try {
+          await client.query(`DROP SEQUENCE IF EXISTS ${qualified(seqName)}`);
+          return { object: seqName, type: 'sequence', success: true };
+        } catch (error) {
+          return {
+            object: seqName,
+            type: 'sequence',
+            success: false,
+            reason: toMessage(error),
+          };
+        }
+      },
+    });
+    for (const r of seqRun) {
+      const seqName = orphanSequences[r.index];
+      if (r.ok && r.value) {
+        result.droppedTables.push(seqName);
+        logger.info(`  Sequência removida "${seqName}".`);
+      } else {
+        logger.warn(`  Falha ao remover sequência "${seqName}": ${toMessage(r.error)}`);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 7. Remover procedures com prefixo ss*
+  // ------------------------------------------------------------------
+  const procRows = await dest.query(
+    `SELECT p.proname AS name
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = $1
+        AND p.prokind = 'f'
+        AND p.proname LIKE 'ss%'
+      ORDER BY p.proname`,
+    [TARGET_SCHEMA]
+  );
+  const proceduresToDrop = (procRows.rows as Array<{ name: string }>).map(
+    (r) => r.name
+  );
+
+  if (proceduresToDrop.length > 0) {
+    logger.info(
+      `Drop sistema: removendo ${proceduresToDrop.length} procedure(s) — ${concurrency} sessão(ões) simultânea(s).`
+    );
+    const procRun = await runWithSessions(proceduresToDrop, {
+      concurrency,
+      createSession: createDestWorkerSession,
+      stopOnError: false,
+      handler: async (procName, client) => {
+        const exists = await client.query(
+          `SELECT 1 FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = $1
+              AND p.proname = $2`,
+          [TARGET_SCHEMA, procName]
+        );
+        if (exists.rows.length === 0) {
+          return { object: procName, type: 'procedure', success: true, reason: 'não existe' };
+        }
+        try {
+          await client.query(`DROP FUNCTION IF EXISTS ${qualified(procName)} CASCADE`);
+          return { object: procName, type: 'procedure', success: true };
+        } catch (error) {
+          return {
+            object: procName,
+            type: 'procedure',
+            success: false,
+            reason: toMessage(error),
+          };
+        }
+      },
+    });
+    for (const r of procRun) {
+      const procName = proceduresToDrop[r.index];
+      if (r.ok && r.value) {
+        result.droppedTables.push(procName);
+        logger.info(`  Procedure removida "${procName}".`);
+      } else {
+        logger.warn(`  Falha ao remover procedure "${procName}": ${toMessage(r.error)}`);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 8. Retornar resumo
+  // ------------------------------------------------------------------
+  const totalDropped =
+    result.droppedTables.length +
+    result.droppedViews.length +
+    result.droppedConstraints.length;
+  result.message =
+    `Drop sistema concluído: ${totalDropped} objeto(s) removido(s). ` +
+    `(tabelas=${result.droppedTables.filter((t) => !t.includes('.')).length}, views=${result.droppedViews.length}, constraints=${result.droppedConstraints.length})`;
+
   return {
     success: true,
-    message: 'Objetos de sistema do catálogo removidos com sucesso.',
+    message: result.message,
     droppedTables: result.droppedTables,
     droppedViews: result.droppedViews,
     droppedConstraints: result.droppedConstraints,
