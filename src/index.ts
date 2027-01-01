@@ -238,9 +238,8 @@ async function main() {
         break;
       }
       const dest = new Client(getConnectionConfig('SUPABASE_DEST_URL'));
-      const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
-      await Promise.all([source.connect(), dest.connect()]);
-      const dropResult = await directDropSystemObjects(source, dest);
+      await dest.connect();
+      const dropResult = await directDropSystemObjects(dest);
       if (dropResult.success) {
         logger.success(`Remoção de objetos de sistema concluída: ${dropResult.message}`);
         logger.info(`Views removidas: ${dropResult.droppedViews.length}, Tabelas removidas: ${dropResult.droppedTables.length}, Constraints FK removidas: ${dropResult.droppedConstraints.length}`);
@@ -248,7 +247,6 @@ async function main() {
         logger.error(`❌ Falha ao remover objetos de sistema: ${dropResult.error ?? 'sem erro detalhado'}`);
         process.exitCode = 1;
       }
-      try { await source.end(); } catch { /* ignore */ }
       try { await dest.end(); } catch { /* ignore */ }
       break;
     }
