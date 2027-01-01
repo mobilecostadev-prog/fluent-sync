@@ -753,50 +753,56 @@ async function readSourceStructures(
 ): Promise<SourceSnapshot> {
   const source = new Client(getConnectionConfig('SUPABASE_SOURCE_URL'));
   await source.connect();
-  logger.debug('Conexão com o banco fonte estabelecida (apenas para ss009/se necessário)');
-  // Definir qual cliente usar para ler estrutura/tabelas
-  // Se destClient for fornecido e a opção de usar dicionário estiver ativa,
-  // lerá estrutura do dicionário (ss* tables). Senão, usa o cliente padrão.
-  // Por padrão, sempre usamos o dicionário para garantir consistência com o fluxo
-  // syncDictionaryByStamp -> applyStructuresToDest (table_sys = 1).
+  logger.debug('Conexão com o banco fonte estabelecida');
+  // A estrutura (pg_catalog) e o dicionário (ss009) são lidos do banco fonte
+  // usando o MESMO cliente já conectado. Antes era criado um novo Client sem
+  // connect(), e as queries ficavam enfileiradas indefinidamente (hang).
+  const structureClient = source;
   const useDictionary = true;
-  // Criar cliente para leitura do dicionário (mesma config da fonte)
-  const structureClient = useDictionary ? new Client(getConnectionConfig('SUPABASE_SOURCE_URL')) : (destClient || source);
   try {
-    // Ler tabela(s) do destino quando destClient fornecido, senão do fonte
-    // Quando usando dicionário, as tabelas vêm filtradas por table_sys = 1 do ss009
-    const tables = useDictionary ? await readTablesFromDictionary(structureClient) : await readSourceTables(structureClient);
-    const sourceTableNames = tables.map((t) => t.name);
-    logger.info(
-      `Banco ${structureClient === source ? 'fonte' : 'destino'}: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`
-    );
+    const allTables = await readSourceTables(structureClient);
+    let tables: SourceTable[];
+    if (useDictionary) {
+      // ss009 guarda codtable (ex.: "A001"); a tabela física no PostgreSQL é
+      // "a0010000001". resolveFlaggedTables faz esse mapeamento contra as
+      // tabelas físicas reais do schema.
+      const flagged = await readFlaggedTables(structureClient);
+      const { resolved, unresolved } = await resolveFlaggedTables(allTables, flagged);
+      const flaggedNames = new Set(resolved.map((r) => r.table));
+      tables = allTables.filter((t) => flaggedNames.has(t.name));
+      logger.info(
+        `Banco fonte: ${tables.length} tabela(s) física(s) resolvida(s) a partir de ${flagged.length} registro(s) em ss009 ` +
+          `(${unresolved.length} ignorado(s); ${allTables.length} tabela(s) no schema "${TARGET_SCHEMA}")`
+      );
+    } else {
+      tables = allTables;
+      logger.info(`Banco fonte: ${tables.length} tabela(s) encontrada(s) no schema "${TARGET_SCHEMA}"`);
+    }
 
     let selected = tables;
-    // Quando lendo do destino e ele está vazio (ex.: após drop:database),
-    // não lançamos erro - permitimos estrutura vazia para que o sync possa
-    // ser concluído com mensagem informativa em vez de falhar totalmente.
-    // O destino está "vazio" quando destClient é fornecido e não há tabelas no schema.
-    const destinationEmpty = destClient && tables.length === 0;
+    // Quando o destino está vazio (ex.: após drop:database), não lançamos erro
+    // para um filtro que não resolve - permitimos que o fluxo continue.
+    const destinationEmpty = Boolean(destClient) && allTables.length === 0;
     if (tableNames && tableNames.length > 0) {
       const requested = Array.from(new Set(tableNames.map((n) => n.trim()).filter(Boolean)));
-      const available = new Set(tables.map((t) => t.name));
+      const available = new Set(allTables.map((t) => t.name));
       const missing = requested.filter((n) => !available.has(n));
       if (missing.length > 0 && !destinationEmpty) {
-        const message = `Tabelas não encontradas no schema "${TARGET_SCHEMA}" do banco ${structureClient === source ? 'fonte' : 'destino'}: ${missing.join(', ')}`;
+        const message = `Tabelas não encontradas no schema "${TARGET_SCHEMA}" do banco fonte: ${missing.join(', ')}`;
         logger.error(message);
         throw new Error(message);
       }
       const wanted = new Set(requested);
-      selected = tables.filter((t) => wanted.has(t.name));
-      logger.info(`Filtro aplicado: ${selected.length} de ${tables.length} tabela(s) selecionada(s)`);
+      selected = allTables.filter((t) => wanted.has(t.name));
+      logger.info(`Filtro aplicado: ${selected.length} de ${allTables.length} tabela(s) selecionada(s)`);
 
       logger.info(
         'Resolvendo dependências das tabelas selecionadas (FKs, funções de trigger e sequências)'
       );
-      // As dependências (FKs, sequências, triggers) são lidas do banco destino, já que
-      // a tabela física já existe lá e seus relacionamentos refletem o estado real.
-      const depClient = destClient ?? source;
-      const expanded = await expandSelectionWithDependencies(depClient, tables, requested);
+      // Dependências (FKs e funções de trigger) são lidas do banco FONTE,
+      // onde a estrutura real das tabelas está disponível (o destino pode
+      // estar vazio na primeira sincronização).
+      const expanded = await expandSelectionWithDependencies(structureClient, allTables, requested);
       selected = expanded.tables;
       if (expanded.autoIncluded.length > 0) {
         logger.info(
@@ -1202,7 +1208,11 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     // agora contém as tabelas de dicionário (ss*) recém-sincronizadas — e não
     // mais de um snapshot lido antes da sincronização do dicionário.
     logger.info('[Fase Dicionário] Releitura da estrutura do destino (tabelas ss* já sincronizadas)');
-    const refreshedSnapshot = await readSourceStructures(undefined, dest);
+    // Preserva a seleção original (incluindo dependências expandidas). Chamar
+    // sem nomes fazia o refresh voltar apenas às tabelas de ss009, descartando
+    // as tabelas incluídas por dependência.
+    const selectedTableNames = structures.map((s) => s.table.name);
+    const refreshedSnapshot = await readSourceStructures(selectedTableNames, dest);
     structures = refreshedSnapshot.structures;
     sequences = refreshedSnapshot.sequences;
     logger.info(
@@ -1288,6 +1298,18 @@ async function applyStructuresToDest(snapshot: SourceSnapshot): Promise<ApplyOut
     // Fase 3: chaves estrangeiras (depois que todas as tabelas referenciadas e
     // seus índices únicos existem)
     logger.info('[Fase 3/4] Chaves estrangeiras');
+    for (const structure of structures) {
+      currentTable = structure.table.name;
+      const existingConstraints = await getExistingConstraintNames(dest, currentTable);
+      for (const con of structure.constraints) {
+        if (con.type !== 'f') continue;
+        if (existingConstraints.has(con.name)) continue;
+        currentStep = `chave estrangeira "${con.name}" da tabela "${currentTable}"`;
+        await addConstraint(dest, currentTable, con);
+        logger.info(`  → Chave estrangeira "${con.name}" aplicada em "${currentTable}"`);
+      }
+    }
+    await commitCheckpoint(dest, 'Chaves estrangeiras (Fase 3/4)', inTransaction);
 
     // Fase 4: triggers (e funções de trigger)
     logger.info('[Fase 4/4] Triggers');
@@ -2133,12 +2155,14 @@ async function runDataExportForStructures(
     }
 
     logger.info(`Exportação de dados: iniciando fase de dados (${flaggedTableNames.length} tabela(s) com ss009.export=1 do fonte)`);
-    // Exportar dados do banco fonte (flaggedFromDest=false)
-    // Isso lê ss009 do fonte para determinar tabelas com export=1
-    return directExportDataFromSourceToDest(
-      flaggedTableNames,
-      { warnUnselected: false, flaggedFromDest: false }
-    );
+    // Exportar dados do banco fonte (flaggedFromDest=false).
+    // Não filtrar por codtable: a função resolve os codtables de ss009 para os
+    // nomes físicos e espera receber nomes físicos no filtro. Passando undefined
+    // exportamos todas as tabelas resolvidas com export=1.
+    return directExportDataFromSourceToDest(undefined, {
+      warnUnselected: false,
+      flaggedFromDest: false,
+    });
   } finally {
     try { await source.end(); } catch { /* ignore */ }
   }
